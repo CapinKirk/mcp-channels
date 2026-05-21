@@ -94,6 +94,14 @@ const CURSOR_SHOW = "\x1b[?25h";
 const CLEAR_LINE = "\x1b[2K";
 const AUTOWRAP_OFF = "\x1b[?7l";
 const AUTOWRAP_ON = "\x1b[?7h";
+// Mouse reporting: 1000 = button events (includes wheel), 1006 = SGR extended
+// encoding (robust for terminals wider/taller than 223 columns/rows). With
+// these on, the wheel scrolls the message pane. Trade-off: native click-drag
+// text selection requires holding Option (iTerm2 / Ghostty) or Shift (most
+// xterm-likes) to bypass mouse capture.
+const MOUSE_ON = "\x1b[?1000h\x1b[?1006h";
+const MOUSE_OFF = "\x1b[?1006l\x1b[?1000l";
+const WHEEL_LINES = 3; // message lines scrolled per wheel event
 // Kitty progressive keyboard enhancement — when terminal supports it, gives
 // us distinct escape sequences for shift+enter, ctrl+enter, etc.
 const KITTY_KBD_ON = "\x1b[>1u";
@@ -300,6 +308,21 @@ function rebuildRenderedLines(): void {
   renderedLines = [];
   for (const f of frames) {
     for (const line of renderMessageBlock(f, f.from === alias)) renderedLines.push(line);
+  }
+}
+
+function maxScroll(): number {
+  return Math.max(0, renderedLines.length - messagesHeight());
+}
+
+// Append a frame's rendered lines. If the user is scrolled up reading history
+// (scrollFromBottom > 0), bump the offset by the number of new lines so the
+// view stays anchored on what they're reading instead of jumping.
+function appendFrame(f: Frame): void {
+  const lines = renderMessageBlock(f, f.from === alias);
+  renderedLines.push(...lines);
+  if (scrollFromBottom > 0) {
+    scrollFromBottom = Math.min(maxScroll(), scrollFromBottom + lines.length);
   }
 }
 
@@ -580,12 +603,12 @@ async function main(): Promise<void> {
     if (msg.type === "event") {
       const f: Frame = { kind: "broadcast", at: msg.at, from: msg.from, to: msg.channel, text: msg.text };
       frames.push(f);
-      renderedLines.push(...renderMessageBlock(f, f.from === alias));
+      appendFrame(f);
       paint();
     } else if (msg.type === "whisper") {
       const f: Frame = { kind: "whisper", at: msg.at, from: msg.from, to: msg.to, text: msg.text };
       frames.push(f);
-      renderedLines.push(...renderMessageBlock(f, f.from === alias));
+      appendFrame(f);
       paint();
     } else if (msg.type === "roster_update") {
       roster = msg.roster;
@@ -598,6 +621,7 @@ async function main(): Promise<void> {
   out(ALT_SCREEN_ON);
   out(CURSOR_HIDE);
   out(AUTOWRAP_OFF);
+  out(MOUSE_ON);
   out(KITTY_KBD_ON);
   process.stdin.setRawMode?.(true);
   process.stdin.resume();
@@ -613,6 +637,7 @@ async function main(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     process.stdin.setRawMode?.(false);
+    out(MOUSE_OFF);
     out(KITTY_KBD_OFF);
     out(AUTOWRAP_ON);
     out(CURSOR_SHOW);
@@ -630,6 +655,7 @@ async function main(): Promise<void> {
   process.on("SIGTERM", () => shutdown(0));
   process.on("uncaughtException", (err) => {
     process.stdin.setRawMode?.(false);
+    out(MOUSE_OFF);
     out(KITTY_KBD_OFF);
     out(AUTOWRAP_ON);
     out(ALT_SCREEN_OFF);
@@ -639,6 +665,7 @@ async function main(): Promise<void> {
 
   sock.on("close", () => {
     process.stdin.setRawMode?.(false);
+    out(MOUSE_OFF);
     out(KITTY_KBD_OFF);
     out(AUTOWRAP_ON);
     out(ALT_SCREEN_OFF);
@@ -646,8 +673,29 @@ async function main(): Promise<void> {
     process.exit(1);
   });
 
+  // SGR mouse events arrive as `\x1b[<btn;col;rowM` (press) / `m` (release),
+  // and several can batch in one data chunk during fast/inertial scroll. We
+  // pull every wheel event out of the chunk and scroll per event. Non-mouse
+  // chunks fall through to single-key parsing.
+  const MOUSE_RE = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/g;
+
   process.stdin.on("data", (chunk) => {
     const seq = chunk.toString("utf8");
+    if (seq.includes("\x1b[<")) {
+      MOUSE_RE.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      let handledMouse = false;
+      while ((m = MOUSE_RE.exec(seq)) !== null) {
+        const btn = parseInt(m[1], 10);
+        if ((btn & 0x40) !== 0) {
+          handledMouse = true;
+          handleKey({ name: btn & 1 ? "wheeldown" : "wheelup" });
+        } else {
+          handledMouse = true; // swallow clicks/drags (no action yet)
+        }
+      }
+      if (handledMouse) return;
+    }
     handleKey(parseKey(seq));
   });
 
@@ -662,12 +710,12 @@ async function main(): Promise<void> {
         await client.call({ type: "send", channel: recipient.name, text });
         const f: Frame = { kind: "broadcast", at: Date.now(), from: alias, to: channel, text };
         frames.push(f);
-        renderedLines.push(...renderMessageBlock(f, true));
+        appendFrame(f);
       } else {
         await client.call({ type: "whisper", channel, to: recipient.name, text });
         const f: Frame = { kind: "whisper", at: Date.now(), from: alias, to: recipient.name, text };
         frames.push(f);
-        renderedLines.push(...renderMessageBlock(f, true));
+        appendFrame(f);
       }
       paint();
     } catch (err) {
@@ -684,6 +732,16 @@ async function main(): Promise<void> {
   function handleKey(key: Key): void {
     if (key.name === "c" && key.ctrl) return shutdown(0);
     if (key.name === "d" && key.ctrl && input.length === 0) return shutdown(0);
+    if (key.name === "wheelup") {
+      scrollFromBottom = Math.min(maxScroll(), scrollFromBottom + WHEEL_LINES);
+      paint();
+      return;
+    }
+    if (key.name === "wheeldown") {
+      scrollFromBottom = Math.max(0, scrollFromBottom - WHEEL_LINES);
+      paint();
+      return;
+    }
     if (key.name === "tab" && key.shift) return cycleRecipient(1);
     if (key.name === "tab") return cycleRecipient(-1);
 
@@ -811,6 +869,7 @@ async function main(): Promise<void> {
 
 main().catch((err) => {
   process.stdin.setRawMode?.(false);
+  out(MOUSE_OFF);
   out(KITTY_KBD_OFF);
   out(AUTOWRAP_ON);
   out(ALT_SCREEN_OFF);

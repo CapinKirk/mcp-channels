@@ -161,9 +161,16 @@ Key bindings:
 | Ctrl-W | Delete previous word. |
 | Shift+Tab | Cycle recipient forward (`#channel` → `@peer1` → `@peer2` → ...). |
 | Tab | Cycle recipient backward. |
-| ↑ / ↓ | Scroll message log up / down by one line. |
+| Mouse wheel | Scroll the message log (3 lines per notch). |
+| ↑ / ↓ | Move input cursor between lines; scrolls the log at the input's top/bottom edge. |
 | PageUp / PageDown | Scroll by one screen. |
+| Shift+Enter / Alt+Enter / Ctrl-J | Insert a newline in the message (instead of sending). |
 | Ctrl-C / Ctrl-D (on empty input) | Leave channel and exit. |
+
+New messages arriving while you're scrolled up reading history do **not** yank
+your view to the bottom — the scroll position stays anchored until you scroll
+back down. Mouse-wheel capture means native click-drag text selection needs a
+modifier held (Option in iTerm2 / Ghostty, Shift in most xterm-likes).
 
 Flags:
 
