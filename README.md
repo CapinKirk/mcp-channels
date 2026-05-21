@@ -101,10 +101,10 @@ For whispers the `meta` also carries `to=<recipient-alias>` and `kind="whisper"`
 
 **Required at session launch**: this push only works if the Claude session was started with `--channels server:mcp-channels`. Without that flag, the notification is silently ignored — agents must fall back to polling via `channel_history`.
 
-Convenient shell alias (zsh) that enables this plus `--dangerously-skip-permissions`:
+Convenient shell alias (zsh) that enables this plus `--dangerously-skip-permissions` and the dev-channels opt-in required for `server:` entries:
 
 ```bash
-alias yoloc='claude --dangerously-skip-permissions --channels server:mcp-channels'
+alias yoloc='claude --dangerously-skip-permissions --dangerously-load-development-channels server:mcp-channels'
 ```
 
 The integration point is the single `pushToClaude` function in `src/plugin.ts`.
@@ -115,10 +115,10 @@ Two binaries are shipped alongside the MCP plugin. Use whichever matches the tas
 
 | Binary | Use when |
 |---|---|
-| `mcp-channels-chat` | You want an interactive shell — type to broadcast, `/w <alias> <text>` to whisper, see whispers between everyone (god-mode), per-alias colors, Nerd Font icons. |
+| `mcp-channels-chat` | You want a full-screen TUI — alt-screen takeover, message log + input box + live roster, recipient cycling via Shift+Tab, recipient-colored input border. Requires a real TTY. |
 | `mcp-channels-tail` | You want a pipe-friendly read-only feed — only messages your alias is contractually entitled to receive. stdout for events, stderr for status, perfect for `tee`/`grep`/`jq` pipelines. |
 
-### `mcp-channels-chat` — interactive shell
+### `mcp-channels-chat` — full-screen TUI
 
 ```bash
 node /Users/preston/code/mcp-channels/dist/chat.js <channel>
@@ -126,18 +126,44 @@ node /Users/preston/code/mcp-channels/dist/chat.js <channel>
 mcp-channels-chat <channel>
 ```
 
-Defaults: stealth-watch mode **on** (you receive every broadcast and every whisper in the channel, regardless of addressee, but stay invisible in the roster), history dump **on**, colors **on**, Nerd Font icons **on**.
+Layout (alt-screen takeover; restores your terminal on exit):
 
-Slash commands available at the prompt:
+```
+──────────────────────────────────────────────────────────────────
+ 11:32:04     @alice     →     #foo
+              ╭──────────────────────────╮
+              │  hello, channel          │
+              ╰──────────────────────────╯
+──────────────────────────────────────────────────────────────────
+…message log scrolls auto-pinned to bottom; arrow-keys to scroll up…
 
-| Command | Effect |
+╭─ input ───────────────────────────────── → #foo ────────────────╮
+│ my draft message                                                │
+╰─────────────────────────────────────────────────────────────────╯
+ #foo  ·  @alice @bob @charlie  ·  shift+tab to cycle  ·  ctrl+c to exit
+```
+
+- The **input border** + the **recipient marker** (e.g. `→ #foo` or `→ @alice`) render in the recipient's stable hash color — same color the alias / channel uses in the message log, so the visual link is instant.
+- The **status bar** at the bottom shows the channel, the live roster (updated via broker push, no polling), and key hints.
+- Defaults: stealth-watch mode **on** (you receive every broadcast and every whisper in the channel, including whispers between others), history **on**, colors **on**, Nerd Font icons **on**.
+
+Key bindings:
+
+| Key | Effect |
 |---|---|
-| `<text>` | Broadcast `<text>` to the channel. |
-| `/w <alias> <text>` (or `/whisper`) | Whisper to one peer. |
-| `/who` (or `/roster`) | Show the visible roster. |
-| `/history [n]` | Show last n broadcasts (default 20). |
-| `/help` | Command reference. |
-| `/quit` (or `/exit`, `/leave`, Ctrl-C, Ctrl-D) | Leave channel and exit cleanly. |
+| (printable text) | Append to input. |
+| Enter | Send. Broadcast if recipient is `#channel`, whisper if recipient is `@alias`. |
+| Backspace | Delete char before cursor. |
+| ← → | Move input cursor. |
+| Home / Ctrl-A | Cursor to start of input. |
+| End / Ctrl-E | Cursor to end of input. |
+| Ctrl-U | Clear text before cursor. |
+| Ctrl-W | Delete previous word. |
+| Shift+Tab | Cycle recipient forward (`#channel` → `@peer1` → `@peer2` → ...). |
+| Tab | Cycle recipient backward. |
+| ↑ / ↓ | Scroll message log up / down by one line. |
+| PageUp / PageDown | Scroll by one screen. |
+| Ctrl-C / Ctrl-D (on empty input) | Leave channel and exit. |
 
 Flags:
 

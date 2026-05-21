@@ -32,6 +32,7 @@ class Client {
   constructor(label) {
     this.label = label;
     this.events = [];
+    this.rosterUpdates = [];
     this.pending = new Map();
     this.nextId = 1;
   }
@@ -52,6 +53,9 @@ class Client {
           if (msg.type === "event" || msg.type === "whisper") {
             this.events.push(msg);
             console.log(`[${this.label}] ${msg.type}:`, JSON.stringify(msg));
+          } else if (msg.type === "roster_update") {
+            this.rosterUpdates.push(msg);
+            console.log(`[${this.label}] roster_update:`, JSON.stringify(msg));
           } else {
             const p = this.pending.get(msg.reqId);
             if (p) {
@@ -231,6 +235,36 @@ try {
   );
   const cWhispersOnTheWire = C.events.slice(cEventsBeforeWhisper).filter((e) => e.type === "whisper");
   await assert(cWhispersOnTheWire.length === 0, `C (regular member) should NOT see whisper, got ${cWhispersOnTheWire.length}`);
+
+  // Trigger one membership change while W (watcher) is attached, so W
+  // observes a roster_update — proves watchers receive these pushes too.
+  const wRosterBefore = W.rosterUpdates.length;
+  await C.send({ type: "leave", channel: "test" });
+  await new Promise((r) => setTimeout(r, 100));
+  await assert(
+    W.rosterUpdates.length === wRosterBefore + 1,
+    `watcher should observe C's leave; got delta ${W.rosterUpdates.length - wRosterBefore}`,
+  );
+
+  // ---------- roster_update fan-out ---------------------------------------
+  // A and W (watcher) should have received roster_update events whenever
+  // someone joined or left the channel during this test.
+  const aJoins = A.rosterUpdates.filter((u) => u.event === "join").map((u) => u.alias);
+  const aLeaves = A.rosterUpdates.filter((u) => u.event === "leave").map((u) => u.alias);
+  await assert(
+    aJoins.includes("B") && aJoins.includes("C"),
+    `A should have seen B and C joins, got joins=${JSON.stringify(aJoins)}`,
+  );
+  await assert(
+    aLeaves.includes("B"),
+    `A should have seen B's first leave, got leaves=${JSON.stringify(aLeaves)}`,
+  );
+  // The watcher W (stealth) should also receive roster_update — useful for
+  // the chat CLI's god-mode view.
+  await assert(
+    W.rosterUpdates.length > 0,
+    `watcher should receive roster_update events; got ${W.rosterUpdates.length}`,
+  );
 
   W.close();
   A.close(); B.close(); C.close();

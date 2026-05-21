@@ -86,7 +86,7 @@ export function makeClient(sock: Socket): BrokerClient {
       } catch {
         continue;
       }
-      if (msg.type === "event" || msg.type === "whisper") {
+      if (msg.type === "event" || msg.type === "whisper" || msg.type === "roster_update") {
         pushHandler?.(msg);
         continue;
       }

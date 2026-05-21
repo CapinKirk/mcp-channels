@@ -110,6 +110,34 @@ function aliasCollides(
   return { collides: false };
 }
 
+// Fan a roster_update event out to every member + every watcher of a channel
+// EXCEPT the client that triggered the change (they already know via the
+// reqId response or by virtue of having disconnected).
+function broadcastRosterUpdate(
+  channel: Channel,
+  event: "join" | "leave",
+  alias: string,
+  excludeClientId?: string,
+): void {
+  const frame = {
+    type: "roster_update" as const,
+    channel: channel.name,
+    roster: rosterOf(channel),
+    event,
+    alias,
+  };
+  for (const memberId of channel.members) {
+    if (memberId === excludeClientId) continue;
+    const peer = clients.get(memberId);
+    if (peer) send(peer, frame);
+  }
+  for (const watcherId of channel.watchers) {
+    if (watcherId === excludeClientId) continue;
+    const watcher = clients.get(watcherId);
+    if (watcher) send(watcher, frame);
+  }
+}
+
 function rosterOf(channel: Channel): RosterEntry[] {
   const out: RosterEntry[] = [];
   for (const clientId of channel.members) {
@@ -196,6 +224,7 @@ function handleMessage(client: Client, msg: ClientMsg): void {
           history: ch.history.slice(-HISTORY_LIMIT),
         },
       });
+      broadcastRosterUpdate(ch, "join", client.alias, client.id);
       return;
     }
 
@@ -234,8 +263,12 @@ function handleMessage(client: Client, msg: ClientMsg): void {
         const wasWatcher = ch.watchers.delete(client.id);
         ch.joinedAt.delete(client.id);
         scheduleChannelEvictionIfEmpty(msg.channel);
-        if (wasMember) log(`${client.alias} left ${msg.channel} (members=${ch.members.size})`);
-        else if (wasWatcher) log(`${client.alias} stopped watching ${msg.channel} (watchers=${ch.watchers.size})`);
+        if (wasMember) {
+          log(`${client.alias} left ${msg.channel} (members=${ch.members.size})`);
+          broadcastRosterUpdate(ch, "leave", client.alias, client.id);
+        } else if (wasWatcher) {
+          log(`${client.alias} stopped watching ${msg.channel} (watchers=${ch.watchers.size})`);
+        }
       }
       client.channels.delete(msg.channel);
       send(client, { type: "ok", reqId: msg.reqId });
@@ -414,10 +447,13 @@ function onConnection(socket: Socket): void {
       for (const name of client.channels) {
         const ch = channels.get(name);
         if (!ch) continue;
-        ch.members.delete(id);
+        const wasMember = ch.members.delete(id);
         ch.watchers.delete(id);
         ch.joinedAt.delete(id);
         scheduleChannelEvictionIfEmpty(name);
+        if (wasMember) {
+          broadcastRosterUpdate(ch, "leave", client.alias, id);
+        }
       }
       clients.delete(id);
       log(`client gone: ${id} (${client.alias})`);

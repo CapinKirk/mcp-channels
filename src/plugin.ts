@@ -149,6 +149,10 @@ class BrokerClient {
       });
       return;
     }
+    // The plugin (Claude-side) does not currently surface roster_update
+    // pushes into the agent — those are consumed by the chat CLI for live
+    // roster display. Agents can call channel_roster on demand.
+    if (msg.type === "roster_update") return;
     const p = this.pending.get(msg.reqId);
     if (!p) return;
     this.pending.delete(msg.reqId);
@@ -355,7 +359,7 @@ const TOOLS = [
   },
   {
     name: "channel_history",
-    description: `Fetch recent broadcast messages from a channel (up to ${HISTORY_LIMIT}). This is a POLLING FALLBACK — under normal operation, inbound traffic arrives automatically as <channel> tags after channel_join. Use channel_history only if the session was started without --channels (so pushes aren't wired) or to catch up on broadcasts that happened before you joined. Whispers are NEVER stored in history; they only arrive via push.`,
+    description: `Fetch recent broadcast messages from a channel (up to ${HISTORY_LIMIT}, in-memory only — survives until the broker process restarts). This is a POLLING FALLBACK — under normal operation, inbound traffic arrives automatically as <channel> tags after channel_join. Use channel_history only if the session was started without --channels (so pushes aren't wired) or to catch up on broadcasts that happened before you joined. Whispers are NEVER stored in history; they only arrive via push.`,
     inputSchema: {
       type: "object",
       properties: {

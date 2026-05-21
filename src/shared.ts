@@ -9,7 +9,10 @@ export const BROKER_SOCK = join(BROKER_DIR, "broker.sock");
 export const BROKER_PID = join(BROKER_DIR, "broker.pid");
 export const BROKER_LOG = join(BROKER_DIR, "broker.log");
 
-export const HISTORY_LIMIT = 20;
+// In-memory rolling history per channel. Bumped to 1000 so a fresh chat
+// session can read effectively "all" prior broadcast traffic (memory cost is
+// trivial — ~100 bytes per entry). History does not survive broker restart.
+export const HISTORY_LIMIT = 1000;
 export const EMPTY_CHANNEL_TTL_MS = 5 * 60 * 1000;
 export const CLIENT_GRACE_MS = 30 * 1000;
 
@@ -129,7 +132,23 @@ export interface BrokerWhisperEvent {
   at: number;
 }
 
-export type BrokerMsg = BrokerOk | BrokerError | BrokerEvent | BrokerWhisperEvent;
+// Fired by the broker to all members + watchers of a channel whenever the
+// member roster changes (someone joined or left). Recipients use this to
+// keep a live view of who is currently in the channel without polling.
+export interface BrokerRosterUpdate {
+  type: "roster_update";
+  channel: string;
+  roster: RosterEntry[];
+  event: "join" | "leave";
+  alias: string; // the alias of whoever just joined or left
+}
+
+export type BrokerMsg =
+  | BrokerOk
+  | BrokerError
+  | BrokerEvent
+  | BrokerWhisperEvent
+  | BrokerRosterUpdate;
 
 export interface ChannelMessage {
   from: string;
