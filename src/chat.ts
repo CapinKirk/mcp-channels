@@ -17,8 +17,11 @@ import {
   fmtTime,
   icon,
   paintAlias,
+  paintChannel,
+  rep,
   setColorEnabled,
   setIconsEnabled,
+  visibleLen,
 } from "./colors.js";
 import type { BrokerMsg, ChannelMessage, RosterEntry } from "./shared.js";
 
@@ -60,14 +63,139 @@ if (!channel) usage(2);
 // rendering
 // ---------------------------------------------------------------------------
 
-function broadcastLine(ts: number, from: string, text: string): string {
-  return `${ANSI.dim(fmtTime(ts))}  ${icon("broadcast")} ${paintAlias(from)}  ${text}`;
+// ---------------------------------------------------------------------------
+// Boxed-message renderer
+// ---------------------------------------------------------------------------
+//
+// Visual structure per message:
+//
+//     ─────────────────────────────────────────────────────────────────
+//      21:32:01     @elite-gl     →     #gl-module
+//                   ╭───────────────────────────────────────╮
+//                   │  build is green on main               │
+//                   ╰───────────────────────────────────────╯
+//
+// - Top separator (full terminal width) groups consecutive messages visually.
+// - Header has wide spacing between time / sender / arrow / destination.
+// - Body sits in a rounded box, indented under the sender, with 2 spaces of
+//   horizontal padding inside.
+// - Long lines wrap at word boundaries to fit the box width.
+//
+// Status lines (/help output, roster dumps, join confirmations, errors) stay
+// as single dim lines — never boxed.
+
+const HEADER_INDENT = " ";
+const BOX_INDENT = "             "; // visually aligns under the sender column
+const BOX_MIN_WIDTH = 32;
+const BOX_MAX_WIDTH = 100;
+
+function termWidth(): number {
+  return process.stdout.columns ?? 80;
 }
 
-function whisperLine(ts: number, from: string, to: string, text: string, kind: "in" | "out" | "observed"): string {
-  const glyph = kind === "in" ? icon("whisperIn") : kind === "out" ? icon("whisperOut") : icon("observe");
-  const arrow = ANSI.magenta("→");
-  return `${ANSI.dim(fmtTime(ts))}  ${glyph} ${paintAlias(from)} ${arrow} ${paintAlias(to)}  ${text}`;
+function wrap(text: string, width: number): string[] {
+  const out: string[] = [];
+  for (const rawLine of text.split("\n")) {
+    if (rawLine.length === 0) {
+      out.push("");
+      continue;
+    }
+    const words = rawLine.split(/(\s+)/);
+    let cur = "";
+    for (const w of words) {
+      if (cur.length + w.length <= width) {
+        cur += w;
+      } else if (w.trim() === "") {
+        if (cur) {
+          out.push(cur);
+          cur = "";
+        }
+      } else if (cur === "") {
+        // single word longer than width — hard-break it
+        let rest = w;
+        while (rest.length > width) {
+          out.push(rest.slice(0, width));
+          rest = rest.slice(width);
+        }
+        cur = rest;
+      } else {
+        out.push(cur);
+        cur = w.trimStart();
+      }
+    }
+    if (cur) out.push(cur);
+  }
+  return out;
+}
+
+function padRight(s: string, target: number): string {
+  const v = visibleLen(s);
+  return v >= target ? s : s + " ".repeat(target - v);
+}
+
+function topSeparator(): string {
+  return ANSI.dim(rep("─", termWidth()));
+}
+
+function renderMessage(opts: {
+  ts: number;
+  fromAlias: string;
+  destination: { kind: "channel" | "alias"; name: string };
+  text: string;
+}): string {
+  const fromTag = paintAlias(opts.fromAlias);
+  const destTag =
+    opts.destination.kind === "channel"
+      ? paintChannel(opts.destination.name)
+      : paintAlias(opts.destination.name);
+  const arrow = ANSI.dim("→");
+  const ts = ANSI.dim(fmtTime(opts.ts));
+
+  // Wide spacing between the header components.
+  const header = `${HEADER_INDENT}${ts}     ${fromTag}     ${arrow}     ${destTag}`;
+
+  // Box body — determine width. Layout per line:
+  //
+  //     │  <padded text to `inner` chars>  │
+  //
+  // Two-space padding each side of the text. Top/bottom rules span the same
+  // visible width as the body, so the box stays rectangular.
+  const PAD = 2;
+  const innerCap = Math.max(
+    BOX_MIN_WIDTH,
+    Math.min(BOX_MAX_WIDTH, termWidth() - BOX_INDENT.length - 2 - PAD * 2),
+  );
+  const wrapped = wrap(opts.text, innerCap);
+  const longest = wrapped.reduce((m, l) => Math.max(m, l.length), 0);
+  const inner = Math.max(BOX_MIN_WIDTH, Math.min(innerCap, longest));
+  const barWidth = inner + PAD * 2;
+  const top = `${BOX_INDENT}${ANSI.dim("╭" + rep("─", barWidth) + "╮")}`;
+  const bottom = `${BOX_INDENT}${ANSI.dim("╰" + rep("─", barWidth) + "╯")}`;
+  const sides = ANSI.dim("│");
+  const padSpaces = " ".repeat(PAD);
+  const body = wrapped
+    .map((line) => `${BOX_INDENT}${sides}${padSpaces}${padRight(line, inner)}${padSpaces}${sides}`)
+    .join("\n");
+
+  return `${topSeparator()}\n${header}\n${top}\n${body}\n${bottom}`;
+}
+
+function broadcastBox(ts: number, fromAlias: string, channel: string, text: string): string {
+  return renderMessage({
+    ts,
+    fromAlias,
+    destination: { kind: "channel", name: channel },
+    text,
+  });
+}
+
+function whisperBox(ts: number, fromAlias: string, toAlias: string, text: string): string {
+  return renderMessage({
+    ts,
+    fromAlias,
+    destination: { kind: "alias", name: toAlias },
+    text,
+  });
 }
 
 function statusLine(text: string): string {
@@ -115,15 +243,11 @@ async function main(): Promise<void> {
 
   client.onPush((msg: BrokerMsg) => {
     if (msg.type === "event") {
-      emit(broadcastLine(msg.at, msg.from, msg.text));
+      emit(broadcastBox(msg.at, msg.from, msg.channel, msg.text));
     } else if (msg.type === "whisper") {
-      // Three possible relationships to a whisper we received:
-      //   - we sent it: from === self
-      //   - we are the recipient: to === self
-      //   - we're observing it: neither (only possible with watch=true)
-      const kind: "in" | "out" | "observed" =
-        msg.from === alias ? "out" : msg.to === alias ? "in" : "observed";
-      emit(whisperLine(msg.at, msg.from, msg.to, msg.text, kind));
+      // Destination of a whisper is always the recipient alias, regardless of
+      // whether we sent it, received it, or are observing it via watch mode.
+      emit(whisperBox(msg.at, msg.from, msg.to, msg.text));
     }
   });
 
@@ -149,7 +273,7 @@ async function main(): Promise<void> {
   }>({ type: "join", channel, alias, watch });
 
   const verb = joinResult.watch ? "watching" : "joined";
-  emit(statusLine(`${verb} ${ANSI.bold(channel)} as ${paintAlias(alias)}`));
+  emit(statusLine(`${verb} ${paintChannel(channel)} as ${paintAlias(alias)}`));
   if (joinResult.roster.length > 0) {
     const names = joinResult.roster.map((r) => paintAlias(r.alias)).join(", ");
     emit(statusLine(`roster: ${names}`));
@@ -158,7 +282,7 @@ async function main(): Promise<void> {
   }
   if (printHistory && joinResult.history.length > 0) {
     emit(ANSI.dim(`--- ${joinResult.history.length} historical message(s) ---`));
-    for (const m of joinResult.history) emit(broadcastLine(m.at, m.from, m.text));
+    for (const m of joinResult.history) emit(broadcastBox(m.at, m.from, channel, m.text));
     emit(ANSI.dim(`--- live ---`));
   }
   emit(statusLine(`type a message to broadcast, or /help for commands`));
@@ -175,7 +299,7 @@ async function main(): Promise<void> {
       try {
         await client.call({ type: "send", channel, text: line });
         // Echo our own broadcast locally — the broker doesn't echo to sender.
-        emit(broadcastLine(Date.now(), alias, line));
+        emit(broadcastBox(Date.now(), alias, channel, line));
       } catch (err) {
         emit(errorLine((err as Error).message));
       }
@@ -208,7 +332,7 @@ async function main(): Promise<void> {
         try {
           await client.call({ type: "whisper", channel, to, text });
           // Echo our own whisper locally too.
-          emit(whisperLine(Date.now(), alias, to, text, "out"));
+          emit(whisperBox(Date.now(), alias, to, text));
         } catch (err) {
           emit(errorLine((err as Error).message));
         }
@@ -232,7 +356,7 @@ async function main(): Promise<void> {
           if (h.history.length === 0) emit(statusLine("(no history)"));
           else {
             emit(ANSI.dim(`--- last ${h.history.length} ---`));
-            for (const m of h.history) emit(broadcastLine(m.at, m.from, m.text));
+            for (const m of h.history) emit(broadcastBox(m.at, m.from, channel, m.text));
             emit(ANSI.dim(`--- end ---`));
           }
         } catch (err) {

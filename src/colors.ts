@@ -71,9 +71,30 @@ export function colorCodeForAlias(alias: string): number {
 }
 
 // Render an alias in its stable color. Bold for emphasis at the line head.
+// Prefix with @ to make it visually distinct from channel names.
 export function paintAlias(alias: string): string {
   const code = colorCodeForAlias(alias);
-  return colorEnabled ? `${ESC}1m${ESC}38;5;${code}m${alias}${RESET}` : alias;
+  const tag = `@${alias}`;
+  return colorEnabled ? `${ESC}1m${ESC}38;5;${code}m${tag}${RESET}` : tag;
+}
+
+// Render a channel name in its stable color. Prefix with # (IRC convention).
+// Channels use a slightly different visual treatment than aliases (no bold) to
+// keep the two visually distinguishable even for similar names.
+export function paintChannel(channel: string): string {
+  const code = colorCodeForAlias(channel);
+  const tag = `#${channel}`;
+  return colorEnabled ? `${ESC}38;5;${code}m${tag}${RESET}` : tag;
+}
+
+// Visible character width (ignoring ANSI escapes).
+export function visibleLen(s: string): number {
+  return s.replace(/\x1b\[[0-9;]*m/g, "").length;
+}
+
+// Repeat a single character n times.
+export function rep(ch: string, n: number): string {
+  return n <= 0 ? "" : ch.repeat(n);
 }
 
 // Nerd Font Private-Use-Area glyphs. Picked from the Material Design Icons
