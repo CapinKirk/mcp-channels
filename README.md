@@ -80,6 +80,29 @@ When a peer sends, the broker pushes a `{type:"event"}` frame to every subscribe
 
 Claude Code surfaces MCP logging notifications into the session. The integration point is the single `pushChannelEvent` function at the top of `src/plugin.ts` — if a future Claude Code release exposes a dedicated channel-publish API, swap that one function.
 
+## Watching a channel from a terminal
+
+The plugin lets a Claude session participate in channels, but if you want a human-readable feed you can leave open, use the bundled `mcp-channels-tail` CLI. It registers as a normal client (visible in the roster), prints the history buffer on attach, and streams live events to stdout.
+
+```bash
+node /Users/preston/code/mcp-channels/dist/tail.js gl-day-coord
+# or, after `npm link`:
+mcp-channels-tail gl-day-coord
+```
+
+Flags:
+
+- `--alias <name>` — display name in the roster (default `tail-<host>-<pid>`).
+- `--no-history` — skip the recent-history dump on attach; only show live messages.
+
+Status lines (peers list, attach/leave) go to stderr; events go to stdout, so you can pipe stdout to a file or `jq` without losing the live stream:
+
+```bash
+mcp-channels-tail gl-day-coord 2>/dev/null | tee channel.log
+```
+
+Ctrl-C cleanly leaves the channel before exiting.
+
 ## Manual smoke test
 
 Open two terminals.
