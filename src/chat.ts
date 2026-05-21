@@ -543,9 +543,29 @@ interface Key {
 }
 
 function parseKey(seq: string): Key {
-  // Kitty progressive enhancement sequences — explicit shift+enter etc.
-  if (seq === "\x1b[13;2u") return { name: "enter", shift: true };
-  if (seq === "\x1b[13;5u") return { name: "enter", ctrl: true };
+  // Kitty keyboard protocol CSI-u: `\x1b[<codepoint>;<mods>u` (mods optional;
+  // optional `:event` suffix). Because we enable disambiguate mode, Ctrl/Alt
+  // combos AND special keys arrive in this form rather than as raw bytes —
+  // this is REQUIRED for ctrl-c to work when the terminal supports the
+  // protocol. mods = 1 + bitmask(shift=1, alt=2, ctrl=4, ...).
+  const csiU = seq.match(/^\x1b\[(\d+)(?:;(\d+))?(?::\d+)?u$/);
+  if (csiU) {
+    const cp = parseInt(csiU[1], 10);
+    const mods = csiU[2] ? parseInt(csiU[2], 10) - 1 : 0;
+    const shift = (mods & 1) !== 0;
+    const alt = (mods & 2) !== 0;
+    const ctrl = (mods & 4) !== 0;
+    if (cp === 13) return { name: "enter", shift, alt, ctrl };
+    if (cp === 9) return { name: "tab", shift };
+    if (cp === 127 || cp === 8) return { name: "backspace" };
+    if (cp === 27) return { name: "escape" };
+    const ch = String.fromCodePoint(cp);
+    if (ctrl) return { name: ch.toLowerCase(), ctrl: true };
+    if (cp >= 32) return { name: "char", text: ch, shift, alt };
+    return { name: "unknown" };
+  }
+
+  // Legacy (non-kitty) explicit shift+enter forms.
   if (seq === "\x1b[27;2;13~") return { name: "enter", shift: true };
 
   // Alt+Enter (or shift+enter in some terminals like Ghostty) — also "newline".
