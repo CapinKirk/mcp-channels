@@ -222,43 +222,65 @@ const defaultAlias = (() => {
 
 const server = new Server(
   { name: "mcp-channels", version: "0.1.0" },
-  { capabilities: { tools: {}, logging: {} } },
+  {
+    capabilities: {
+      tools: {},
+      // Claude Code's Channels feature: enables this MCP server to push
+      // asynchronous events as in-band `<channel source="mcp-channels" ...>`
+      // tags into the running Claude session, provided the session was
+      // started with `claude --channels server:mcp-channels` (or the `yoloc`
+      // alias which sets it). Per Claude Code docs, channels are an
+      // experimental capability keyed under "claude/channel".
+      experimental: { "claude/channel": {} },
+    },
+  },
 );
 
-// Push inbound channel pushes into the Claude session. MCP logging
-// notifications are the standard surface that Claude Code listens on for
-// channel-style pushes; if a future Claude Code release exposes a dedicated
-// channel-publish API, swap this single function.
+// Push inbound channel traffic into the Claude session via the Claude Code
+// Channels feature. The MCP server emits a `notifications/claude/channel`
+// notification; Claude Code converts it into a `<channel>` tag visible to
+// the model in the current turn — no polling required.
+//
+// `content` is the human-readable line; `meta` becomes XML attributes
+// (channel, from, to?, kind, at) so the model can route on structure.
+//
+// Falls back to a no-op if --channels was not enabled at session start (the
+// notification is silently ignored by Claude Code). In that case, agents can
+// still poll via channel_history.
 function pushToClaude(push: InboundPush): void {
-  if (push.kind === "broadcast") {
-    server
-      .sendLoggingMessage({
-        level: "info",
-        logger: `channel:${push.channel}`,
-        data: {
-          channel: push.channel,
-          from: push.from,
-          text: push.text,
-          at: new Date(push.at).toISOString(),
-        },
-      })
-      .catch(() => undefined);
-  } else {
-    server
-      .sendLoggingMessage({
-        level: "info",
-        logger: `whisper:${push.channel}`,
-        data: {
-          kind: "whisper",
-          channel: push.channel,
-          from: push.from,
-          to: push.to,
-          text: push.text,
-          at: new Date(push.at).toISOString(),
-        },
-      })
-      .catch(() => undefined);
-  }
+  const at = new Date(push.at).toISOString();
+  const params =
+    push.kind === "broadcast"
+      ? {
+          content: `[${push.channel}] ${push.from}: ${push.text}`,
+          meta: {
+            channel: push.channel,
+            from: push.from,
+            kind: "broadcast",
+            at,
+          },
+        }
+      : {
+          content: `[${push.channel}] ${push.from} → ${push.to}: ${push.text}`,
+          meta: {
+            channel: push.channel,
+            from: push.from,
+            to: push.to,
+            kind: "whisper",
+            at,
+          },
+        };
+  // Cast to any: notifications/claude/channel is a Claude-Code-specific
+  // method not in the MCP base spec, so the SDK's ServerNotification union
+  // doesn't include it. The transport layer accepts arbitrary JSON-RPC
+  // notifications regardless.
+  server
+    .notification({
+      method: "notifications/claude/channel",
+      params,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    } as any)
+    .catch(() => undefined);
 }
 
 const broker = new BrokerClient({
@@ -275,15 +297,17 @@ const TOOLS = [
   {
     name: "channel_join",
     description:
-      "Subscribe this Claude session to a named channel. Creates the channel if it is new. Returns the current roster and recent history.",
+      "Subscribe this Claude session to a named channel for cross-session coordination (intra-worktree teammates, sibling Claude sessions, or terminal-side observers). Creates the channel if new. Returns the current roster (other sessions present) and recent broadcast history.\n\n" +
+      "INBOUND TRAFFIC ARRIVES AUTOMATICALLY. After joining, every broadcast and every whisper addressed to this session is delivered IN-BAND as a `<channel source=\"mcp-channels\" channel=\"<name>\" from=\"<alias>\" kind=\"broadcast|whisper\" [to=\"<alias>\"] at=\"<iso8601>\">...</channel>` tag in the conversation context. Treat each `<channel>` tag as a fresh message from a teammate — read it, decide if it needs acknowledgement or action, and respond inline. DO NOT poll channel_history in a loop; the push is automatic.\n\n" +
+      "Push requires the session to have been started with `claude --channels server:mcp-channels` (e.g. via the `yoloc` shell alias). If pushes are not arriving, the session was launched without the flag — channel_history is then the only way to read traffic.",
     inputSchema: {
       type: "object",
       properties: {
-        channel: { type: "string", description: "Channel name." },
+        channel: { type: "string", description: "Channel name. Use a stable, descriptive slug (e.g. 'gl-module', 'spartan-revamp')." },
         alias: {
           type: "string",
           description:
-            "Optional display name for this session inside the channel. Defaults to the worktree basename.",
+            "Optional display name for this session inside the channel. Prefer setting it once up-front via channel_set_identity rather than per-join.",
         },
       },
       required: ["channel"],
@@ -292,7 +316,7 @@ const TOOLS = [
   },
   {
     name: "channel_leave",
-    description: "Unsubscribe this session from a channel.",
+    description: "Unsubscribe this session from a channel. After leaving, no further inbound `<channel>` tags for this channel will arrive.",
     inputSchema: {
       type: "object",
       properties: { channel: { type: "string" } },
@@ -302,13 +326,13 @@ const TOOLS = [
   },
   {
     name: "channel_list",
-    description: "List channels this session is currently subscribed to, with peers in each.",
+    description: "List channels this session is currently subscribed to, with peers in each. Useful for confirming which channels are wired up before sending.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
     name: "channel_send",
     description:
-      "Broadcast a message to every other subscriber in the channel. Fire-and-forget — peers offline at send time do not receive it.",
+      "Broadcast a message to every other subscriber in the channel. Fire-and-forget — peers offline at send time do not receive it (they will see it in channel_history if they join later, since broadcasts are kept in a rolling 20-message buffer). Subscribers see your message arrive as a `<channel kind=\"broadcast\" from=\"<your-alias>\">` tag in their conversation.",
     inputSchema: {
       type: "object",
       properties: {
@@ -321,7 +345,7 @@ const TOOLS = [
   },
   {
     name: "channel_roster",
-    description: "List who is currently subscribed to a channel.",
+    description: "List who is currently subscribed to a channel (their aliases and session IDs). Call this before channel_whisper to confirm the target peer is present, or to discover which feature-aliases are active for intra-worktree coordination.",
     inputSchema: {
       type: "object",
       properties: { channel: { type: "string" } },
@@ -331,7 +355,7 @@ const TOOLS = [
   },
   {
     name: "channel_history",
-    description: `Fetch recent messages from a channel (up to ${HISTORY_LIMIT}).`,
+    description: `Fetch recent broadcast messages from a channel (up to ${HISTORY_LIMIT}). This is a POLLING FALLBACK — under normal operation, inbound traffic arrives automatically as <channel> tags after channel_join. Use channel_history only if the session was started without --channels (so pushes aren't wired) or to catch up on broadcasts that happened before you joined. Whispers are NEVER stored in history; they only arrive via push.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -345,7 +369,7 @@ const TOOLS = [
   {
     name: "channel_whisper",
     description:
-      "Send a direct message to one specific peer inside a channel. Both sender and recipient must currently be in the channel. The message is not stored in history and is delivered only to the named recipient (other channel members do not see it). Fire-and-forget — if the recipient is offline at send-time, the whisper is rejected. Use channel_roster first to confirm the target alias is present.",
+      "Send a direct message to one specific peer inside a channel — like a Slack DM scoped to channel co-membership. Both sender and recipient must currently be in the channel. The message is delivered ONLY to the named recipient (other channel members do not see it) and is NOT stored in history (ephemeral). The recipient sees your message arrive as a `<channel kind=\"whisper\" from=\"<your-alias>\" to=\"<their-alias>\">` tag in their conversation. Use channel_roster first to confirm the target alias is present — sending to an absent alias is rejected with an error.",
     inputSchema: {
       type: "object",
       properties: {
@@ -360,7 +384,9 @@ const TOOLS = [
   {
     name: "channel_set_identity",
     description:
-      "Set this session's display name (alias) for all channels. Call once near session start so peers see a meaningful identity (e.g., the feature slug this session is working on) instead of the worktree-derived default. Fails if the alias collides with another peer in any channel this session is already in.",
+      "Set this session's display name (alias) for all channels. Call this ONCE near session start, before joining any channels, with a name that identifies what this session represents — typically the feature slug being worked on (e.g. 'w0-gl-foundation', 'spartan-revamp'). Peers in any joined channel will see this name as the `from` attribute on your broadcasts and whispers.\n\n" +
+      "Recommended setup sequence for intra-worktree coordination: (1) channel_set_identity('<feature-slug>'), (2) channel_join('<team-channel>'), (3) listen for inbound `<channel>` tags and respond via channel_send / channel_whisper.\n\n" +
+      "Fails if the alias collides with another peer already in any channel this session is in. The broker enforces alias uniqueness per channel to prevent two sessions impersonating the same identity.",
     inputSchema: {
       type: "object",
       properties: {

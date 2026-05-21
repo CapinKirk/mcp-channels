@@ -78,11 +78,36 @@ Repeat per worktree, changing the alias. The first session to start the plugin a
 
 ## How inbound messages reach Claude
 
-When a peer broadcasts, the broker pushes a `{type:"event"}` frame to every other subscriber's plugin. The plugin forwards it into the Claude session as an MCP **logging notification** with `logger: "channel:<name>"` and `data: {channel, from, text, at}`.
+The plugin uses **Claude Code's Channels feature** (`notifications/claude/channel`) — a first-party push primitive that surfaces external events as in-band `<channel source="mcp-channels" ...>` tags in the Claude session conversation. No polling required; messages arrive in the next model turn automatically.
 
-When a peer whispers, the broker pushes a `{type:"whisper"}` frame **only to the named recipient**. The plugin forwards it with `logger: "whisper:<channel>"` and `data: {kind: "whisper", channel, from, to, text, at}`.
+The wire flow:
 
-Claude Code surfaces MCP logging notifications into the session. The integration point is the single `pushToClaude` function at the top of `src/plugin.ts` — if a future Claude Code release exposes a dedicated channel-publish API, swap that one function.
+1. A peer's plugin or the chat CLI calls `channel_send` / `channel_whisper`. The broker fans the frame out to subscribers.
+2. The recipient plugin receives a `{type:"event"|"whisper"}` frame on its broker connection.
+3. The plugin fires `notifications/claude/channel` with `content` (human-readable line) and `meta` attributes:
+   ```
+   notifications/claude/channel
+     content: "[gl-module] elite-day: build is green"
+     meta:    { channel: "gl-module", from: "elite-day", kind: "broadcast", at: "2026-..." }
+   ```
+4. Claude Code renders it into the session as:
+   ```xml
+   <channel source="mcp-channels" channel="gl-module" from="elite-day" kind="broadcast" at="2026-...">
+     [gl-module] elite-day: build is green
+   </channel>
+   ```
+
+For whispers the `meta` also carries `to=<recipient-alias>` and `kind="whisper"`.
+
+**Required at session launch**: this push only works if the Claude session was started with `--channels server:mcp-channels`. Without that flag, the notification is silently ignored — agents must fall back to polling via `channel_history`.
+
+Convenient shell alias (zsh) that enables this plus `--dangerously-skip-permissions`:
+
+```bash
+alias yoloc='claude --dangerously-skip-permissions --channels server:mcp-channels'
+```
+
+The integration point is the single `pushToClaude` function in `src/plugin.ts`.
 
 ## Terminal-side tools
 
