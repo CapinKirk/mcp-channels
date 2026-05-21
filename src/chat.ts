@@ -36,6 +36,7 @@ import {
   rep,
   setColorEnabled,
   setIconsEnabled,
+  setSymbolsWide,
   visibleLen,
 } from "./colors.js";
 import type {
@@ -114,6 +115,33 @@ function moveTo(col: number, row: number): string {
 
 function out(s: string): void {
   process.stdout.write(s);
+}
+
+// Measure how many columns the terminal actually advances for an emoji-
+// presentation BMP symbol. Print it at a scratch cell, ask the terminal for
+// the cursor column (DSR `\x1b[6n` → `\x1b[<row>;<col>R`), and return
+// col-1. Must run in raw mode before the main key handler is attached so the
+// DSR reply isn't swallowed. Falls back to 2 (spec) on timeout.
+function probeAmbiguousWidth(): Promise<number> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (w: number) => {
+      if (done) return;
+      done = true;
+      process.stdin.removeListener("data", onData);
+      clearTimeout(timer);
+      resolve(w);
+    };
+    const onData = (chunk: Buffer | string) => {
+      const s = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      const m = s.match(/\x1b\[(\d+);(\d+)R/);
+      if (m) finish(Math.max(1, parseInt(m[2], 10) - 1));
+    };
+    const timer = setTimeout(() => finish(2), 300);
+    process.stdin.on("data", onData);
+    // Scratch row 1 col 1: clear line, print probe symbol, request position.
+    out("\x1b[1;1H\x1b[2K✅\x1b[6n");
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -668,6 +696,13 @@ async function main(): Promise<void> {
   process.stdin.resume();
   process.stdin.setEncoding("utf8");
 
+  // Calibrate ambiguous emoji width to THIS terminal before the first paint,
+  // then re-render any history with the corrected metric. Runs before the
+  // main key handler is attached so the DSR reply isn't consumed as input.
+  const ambiguousWidth = await probeAmbiguousWidth();
+  setSymbolsWide(ambiguousWidth >= 2);
+  rebuildRenderedLines();
+
   process.stdout.on("resize", () => {
     rebuildRenderedLines();
     paint();
@@ -725,6 +760,8 @@ async function main(): Promise<void> {
 
   process.stdin.on("data", (chunk) => {
     const seq = chunk.toString("utf8");
+    // Ignore any stray cursor-position reports (e.g. a late probe reply).
+    if (/\x1b\[\d+;\d+R/.test(seq)) return;
     if (seq.includes("\x1b[<")) {
       MOUSE_RE.lastIndex = 0;
       let m: RegExpExecArray | null;

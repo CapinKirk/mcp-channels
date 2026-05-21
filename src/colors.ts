@@ -5,6 +5,11 @@
 
 let colorEnabled = process.stdout.isTTY === true;
 let iconsEnabled = true;
+// Whether the terminal renders emoji-presentation BMP symbols (✅ ⏩ ✏️ ☀ …)
+// as 2 columns. Spec says yes, but terminals disagree (iTerm2 without the
+// "Unicode 9+ widths" setting renders them as 1). Calibrated at runtime by
+// the chat client's width probe; defaults to spec-compliant 2.
+let symbolsWide = true;
 
 export function setColorEnabled(b: boolean): void {
   colorEnabled = b;
@@ -12,6 +17,10 @@ export function setColorEnabled(b: boolean): void {
 
 export function setIconsEnabled(b: boolean): void {
   iconsEnabled = b;
+}
+
+export function setSymbolsWide(b: boolean): void {
+  symbolsWide = b;
 }
 
 const ESC = "\x1b[";
@@ -94,6 +103,43 @@ export function paintChannel(channel: string): string {
 // covers the common cases (emoji, CJK) without a wcwidth dependency. ZWJ
 // emoji sequences (e.g. multi-person family glyphs) are over-counted, but
 // those are rare in chat traffic.
+// Unambiguously double-width across terminals: CJK blocks + astral-plane
+// emoji (U+1F000+). These render as 2 columns essentially everywhere.
+function isAlwaysWide(cp: number): boolean {
+  return (
+    (cp >= 0x1100 && cp <= 0x115f) || // Hangul Jamo
+    (cp >= 0x2e80 && cp <= 0x303e) || // CJK radicals .. punctuation
+    (cp >= 0x3041 && cp <= 0x33ff) || // Hiragana .. CJK compat
+    (cp >= 0x3400 && cp <= 0x4dbf) || // CJK ext A
+    (cp >= 0x4e00 && cp <= 0x9fff) || // CJK unified
+    (cp >= 0xa000 && cp <= 0xa4cf) || // Yi
+    (cp >= 0xac00 && cp <= 0xd7a3) || // Hangul syllables
+    (cp >= 0xf900 && cp <= 0xfaff) || // CJK compat ideographs
+    (cp >= 0xfe30 && cp <= 0xfe4f) || // CJK compat forms
+    (cp >= 0xff00 && cp <= 0xff60) || // fullwidth forms
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f000 && cp <= 0x1f02f) || // mahjong
+    (cp >= 0x1f0a0 && cp <= 0x1f0ff) || // playing cards
+    (cp >= 0x1f100 && cp <= 0x1f1ff) || // enclosed + regional indicators
+    (cp >= 0x1f200 && cp <= 0x1f2ff) ||
+    (cp >= 0x1f300 && cp <= 0x1faff) // main emoji + symbols & pictographs
+  );
+}
+
+// Emoji-presentation BMP symbols whose column count is terminal-dependent
+// (1 or 2). Gated on the runtime-calibrated `symbolsWide` flag.
+function isAmbiguousSymbol(cp: number): boolean {
+  return (
+    cp === 0x231a || cp === 0x231b || // ⌚ ⌛
+    (cp >= 0x23e9 && cp <= 0x23f3) || // ⏩ .. ⏳ media/clock emoji
+    (cp >= 0x23f8 && cp <= 0x23fa) ||
+    (cp >= 0x25fd && cp <= 0x25fe) || // ◽ ◾
+    (cp >= 0x2600 && cp <= 0x26ff) || // misc symbols (☀ ⚠ ⛔ …)
+    (cp >= 0x2700 && cp <= 0x27bf) || // dingbats (✂ ✅ ✈ ✏ …)
+    cp === 0x2b1b || cp === 0x2b1c || cp === 0x2b50 || cp === 0x2b55
+  );
+}
+
 function codePointWidth(cp: number): number {
   if (cp === 0) return 0;
   // Zero-width: combining marks, variation selectors, ZWJ, zero-width spaces.
@@ -108,34 +154,8 @@ function codePointWidth(cp: number): number {
   ) {
     return 0;
   }
-  // Wide (2-column): CJK blocks + emoji ranges.
-  if (
-    (cp >= 0x1100 && cp <= 0x115f) || // Hangul Jamo
-    (cp >= 0x2e80 && cp <= 0x303e) || // CJK radicals .. punctuation
-    (cp >= 0x3041 && cp <= 0x33ff) || // Hiragana .. CJK compat
-    (cp >= 0x3400 && cp <= 0x4dbf) || // CJK ext A
-    (cp >= 0x4e00 && cp <= 0x9fff) || // CJK unified
-    (cp >= 0xa000 && cp <= 0xa4cf) || // Yi
-    (cp >= 0xac00 && cp <= 0xd7a3) || // Hangul syllables
-    (cp >= 0xf900 && cp <= 0xfaff) || // CJK compat ideographs
-    (cp >= 0xfe30 && cp <= 0xfe4f) || // CJK compat forms
-    (cp >= 0xff00 && cp <= 0xff60) || // fullwidth forms
-    (cp >= 0xffe0 && cp <= 0xffe6) ||
-    cp === 0x231a || cp === 0x231b || // ⌚ ⌛
-    (cp >= 0x23e9 && cp <= 0x23f3) || // ⏩ .. ⏳ media/clock emoji
-    (cp >= 0x23f8 && cp <= 0x23fa) ||
-    (cp >= 0x25fd && cp <= 0x25fe) || // ◽ ◾
-    (cp >= 0x2600 && cp <= 0x26ff) || // misc symbols (☀ ⚠ ⛔ …)
-    (cp >= 0x2700 && cp <= 0x27bf) || // dingbats (✂ ✅ ✈ ✏ …)
-    cp === 0x2b1b || cp === 0x2b1c || cp === 0x2b50 || cp === 0x2b55 ||
-    (cp >= 0x1f000 && cp <= 0x1f02f) || // mahjong
-    (cp >= 0x1f0a0 && cp <= 0x1f0ff) || // playing cards
-    (cp >= 0x1f100 && cp <= 0x1f1ff) || // enclosed + regional indicators
-    (cp >= 0x1f200 && cp <= 0x1f2ff) ||
-    (cp >= 0x1f300 && cp <= 0x1faff) // main emoji + symbols & pictographs
-  ) {
-    return 2;
-  }
+  if (isAlwaysWide(cp)) return 2;
+  if (isAmbiguousSymbol(cp)) return symbolsWide ? 2 : 1;
   return 1;
 }
 
@@ -152,7 +172,9 @@ export function visibleLen(s: string): number {
     const next = i + 1 < chars.length ? chars[i + 1].codePointAt(0) ?? 0 : 0;
     if (cp === 0xfe0f) continue; // VS16 counted via its base char below
     if (next === 0xfe0f) {
-      w += 2; // base + VS16 → emoji presentation
+      // base + VS16 → emoji presentation. Honor it only if this terminal
+      // renders emoji-presentation symbols wide; otherwise it stays 1.
+      w += Math.max(codePointWidth(cp), symbolsWide ? 2 : 1);
       continue;
     }
     w += codePointWidth(cp);
