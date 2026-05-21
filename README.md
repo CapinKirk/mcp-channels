@@ -84,9 +84,49 @@ When a peer whispers, the broker pushes a `{type:"whisper"}` frame **only to the
 
 Claude Code surfaces MCP logging notifications into the session. The integration point is the single `pushToClaude` function at the top of `src/plugin.ts` — if a future Claude Code release exposes a dedicated channel-publish API, swap that one function.
 
-## Watching a channel from a terminal
+## Terminal-side tools
 
-The plugin lets a Claude session participate in channels, but if you want a human-readable feed you can leave open, use the bundled `mcp-channels-tail` CLI. It registers as a normal client (visible in the roster), prints the history buffer on attach, and streams live events to stdout.
+Two binaries are shipped alongside the MCP plugin. Use whichever matches the task:
+
+| Binary | Use when |
+|---|---|
+| `mcp-channels-chat` | You want an interactive shell — type to broadcast, `/w <alias> <text>` to whisper, see whispers between everyone (god-mode), per-alias colors, Nerd Font icons. |
+| `mcp-channels-tail` | You want a pipe-friendly read-only feed — only messages your alias is contractually entitled to receive. stdout for events, stderr for status, perfect for `tee`/`grep`/`jq` pipelines. |
+
+### `mcp-channels-chat` — interactive shell
+
+```bash
+node /Users/preston/code/mcp-channels/dist/chat.js <channel>
+# or after `npm link`:
+mcp-channels-chat <channel>
+```
+
+Defaults: stealth-watch mode **on** (you receive every broadcast and every whisper in the channel, regardless of addressee, but stay invisible in the roster), history dump **on**, colors **on**, Nerd Font icons **on**.
+
+Slash commands available at the prompt:
+
+| Command | Effect |
+|---|---|
+| `<text>` | Broadcast `<text>` to the channel. |
+| `/w <alias> <text>` (or `/whisper`) | Whisper to one peer. |
+| `/who` (or `/roster`) | Show the visible roster. |
+| `/history [n]` | Show last n broadcasts (default 20). |
+| `/help` | Command reference. |
+| `/quit` (or `/exit`, `/leave`, Ctrl-C, Ctrl-D) | Leave channel and exit cleanly. |
+
+Flags:
+
+- `--alias <name>` — display name in the channel (default `chat-<host>-<pid>`).
+- `--no-watch` — join as a normal visible member instead of a stealth watcher.
+- `--no-history` — skip the history dump on attach.
+- `--no-icons` — disable Nerd Font glyphs (use if your terminal renders them as boxes).
+- `--no-color` — disable ANSI colors.
+
+Per-alias colors are deterministic — the same alias renders in the same color across both the chat and the tail.
+
+### `mcp-channels-tail` — read-only feed
+
+Same color/icon conventions as the chat, but no input and no watch mode. Registers as a visible client in the roster.
 
 ```bash
 node /Users/preston/code/mcp-channels/dist/tail.js gl-day-coord

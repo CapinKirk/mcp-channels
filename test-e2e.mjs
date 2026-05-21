@@ -199,6 +199,40 @@ try {
     await assert(/self/.test(e.message), `expected self-whisper error, got: ${e.message}`);
   }
 
+  // ---------- Watcher (stealth) -------------------------------------------
+  // Spawn a watcher client W; A broadcasts; W should receive it and W should
+  // NOT appear in the roster.
+  const W = new Client("W");
+  await W.connect();
+  await W.send({ type: "register", sessionId: "sW", alias: "W", pid: 0, worktree: "/tmp/W" });
+  const watchJoin = await W.send({ type: "join", channel: "test", watch: true });
+  await assert(watchJoin.watch === true, "watcher join should echo watch=true");
+
+  const rosterWithWatcher = await A.send({ type: "roster", channel: "test" });
+  const watcherInRoster = rosterWithWatcher.roster.find((r) => r.sessionId === "sW");
+  await assert(!watcherInRoster, "watcher should NOT appear in roster");
+
+  const wEventsBefore = W.events.length;
+  await A.send({ type: "send", channel: "test", text: "broadcast for watcher" });
+  await new Promise((r) => setTimeout(r, 100));
+  const wBroadcasts = W.events.slice(wEventsBefore).filter((e) => e.type === "event");
+  await assert(wBroadcasts.length === 1, `watcher should see 1 broadcast, got ${wBroadcasts.length}`);
+  await assert(wBroadcasts[0].text === "broadcast for watcher", "watcher broadcast payload wrong");
+
+  // Whisper between A and B; W (watcher) should see it; C (regular member) should NOT.
+  const wEventsBeforeWhisper = W.events.length;
+  const cEventsBeforeWhisper = C.events.length;
+  await A.send({ type: "whisper", channel: "test", to: "B", text: "private to B" });
+  await new Promise((r) => setTimeout(r, 100));
+  const wObservedWhispers = W.events.slice(wEventsBeforeWhisper).filter((e) => e.type === "whisper");
+  await assert(
+    wObservedWhispers.length === 1 && wObservedWhispers[0].from === "feature-w0" && wObservedWhispers[0].to === "B",
+    `watcher should observe 1 whisper A→B, got ${JSON.stringify(wObservedWhispers)}`,
+  );
+  const cWhispersOnTheWire = C.events.slice(cEventsBeforeWhisper).filter((e) => e.type === "whisper");
+  await assert(cWhispersOnTheWire.length === 0, `C (regular member) should NOT see whisper, got ${cWhispersOnTheWire.length}`);
+
+  W.close();
   A.close(); B.close(); C.close();
   await new Promise((r) => setTimeout(r, 200));
   broker.kill();

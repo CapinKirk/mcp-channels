@@ -29,6 +29,11 @@ export interface ClientJoin {
   reqId: number;
   channel: string;
   alias?: string;
+  // If true, the client joins as a stealth shadow subscriber: receives every
+  // broadcast AND every whisper in the channel, but is not present in any
+  // roster output and does not appear to other members. Used by the chat CLI
+  // to enable a god-mode observer view for debugging agent conversations.
+  watch?: boolean;
 }
 
 export interface ClientLeave {

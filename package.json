@@ -6,16 +6,19 @@
   "bin": {
     "mcp-channels": "dist/plugin.js",
     "mcp-channels-broker": "dist/broker.js",
-    "mcp-channels-tail": "dist/tail.js"
+    "mcp-channels-tail": "dist/tail.js",
+    "mcp-channels-chat": "dist/chat.js"
   },
   "scripts": {
     "build": "tsc",
     "dev:plugin": "tsx src/plugin.ts",
     "dev:broker": "tsx src/broker.ts",
     "dev:tail": "tsx src/tail.ts",
+    "dev:chat": "tsx src/chat.ts",
     "start:plugin": "node dist/plugin.js",
     "start:broker": "node dist/broker.js",
-    "start:tail": "node dist/tail.js"
+    "start:tail": "node dist/tail.js",
+    "start:chat": "node dist/chat.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0"
