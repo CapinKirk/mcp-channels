@@ -1,0 +1,28 @@
+{
+  "name": "mcp-channels",
+  "version": "0.1.0",
+  "description": "Cross-instance messaging for Claude Code — opt-in named channels backed by a single local broker.",
+  "type": "module",
+  "bin": {
+    "mcp-channels": "dist/plugin.js",
+    "mcp-channels-broker": "dist/broker.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev:plugin": "tsx src/plugin.ts",
+    "dev:broker": "tsx src/broker.ts",
+    "start:plugin": "node dist/plugin.js",
+    "start:broker": "node dist/broker.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

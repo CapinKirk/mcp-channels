@@ -1,0 +1,147 @@
+// Lightweight e2e: spin up broker, connect two clients, verify A->B delivery
+// + history replay + roster. Exits 0 on success.
+
+import { spawn } from "node:child_process";
+import { Socket } from "node:net";
+import { existsSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+import { homedir } from "node:os";
+
+const SOCK = join(homedir(), ".claude-channels", "broker.sock");
+const PID = join(homedir(), ".claude-channels", "broker.pid");
+
+function clean() {
+  if (existsSync(SOCK)) try { unlinkSync(SOCK); } catch {}
+  if (existsSync(PID)) try { unlinkSync(PID); } catch {}
+}
+
+clean();
+
+const broker = spawn("node", ["dist/broker.js"], { stdio: "inherit" });
+
+async function waitForSocket() {
+  const start = Date.now();
+  while (Date.now() - start < 3000) {
+    if (existsSync(SOCK)) return;
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  throw new Error("broker socket never appeared");
+}
+
+class Client {
+  constructor(label) {
+    this.label = label;
+    this.events = [];
+    this.pending = new Map();
+    this.nextId = 1;
+  }
+  connect() {
+    return new Promise((resolve, reject) => {
+      this.sock = new Socket();
+      this.buf = "";
+      this.sock.once("error", reject);
+      this.sock.connect(SOCK, () => resolve());
+      this.sock.on("data", (chunk) => {
+        this.buf += chunk.toString("utf8");
+        let i;
+        while ((i = this.buf.indexOf("\n")) >= 0) {
+          const line = this.buf.slice(0, i).trim();
+          this.buf = this.buf.slice(i + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          if (msg.type === "event") {
+            this.events.push(msg);
+            console.log(`[${this.label}] event:`, JSON.stringify(msg));
+          } else {
+            const p = this.pending.get(msg.reqId);
+            if (p) {
+              this.pending.delete(msg.reqId);
+              msg.type === "ok" ? p.resolve(msg.data) : p.reject(new Error(msg.message));
+            }
+          }
+        }
+      });
+    });
+  }
+  send(body) {
+    const reqId = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(reqId, { resolve, reject });
+      this.sock.write(JSON.stringify({ ...body, reqId }) + "\n");
+    });
+  }
+  close() { this.sock.end(); }
+}
+
+async function assert(cond, msg) {
+  if (!cond) {
+    console.error("ASSERTION FAILED:", msg);
+    broker.kill();
+    process.exit(1);
+  }
+}
+
+try {
+  await waitForSocket();
+
+  const A = new Client("A");
+  const B = new Client("B");
+  await A.connect();
+  await B.connect();
+
+  await A.send({ type: "register", sessionId: "sA", alias: "A", pid: 0, worktree: "/tmp/A" });
+  await B.send({ type: "register", sessionId: "sB", alias: "B", pid: 0, worktree: "/tmp/B" });
+
+  const joinA = await A.send({ type: "join", channel: "test" });
+  console.log("[A] join result:", JSON.stringify(joinA));
+  await assert(joinA.roster.length === 1, "A roster should be 1 after self-join");
+
+  const joinB = await B.send({ type: "join", channel: "test" });
+  console.log("[B] join result:", JSON.stringify(joinB));
+  await assert(joinB.roster.length === 2, "B roster should be 2 after join");
+
+  const sendRes = await A.send({ type: "send", channel: "test", text: "hello from A" });
+  console.log("[A] send result:", JSON.stringify(sendRes));
+  await assert(sendRes.delivered === 1, "A should have delivered to 1 peer");
+
+  await new Promise((r) => setTimeout(r, 100));
+
+  await assert(B.events.length === 1, `B should have 1 event, got ${B.events.length}`);
+  await assert(B.events[0].from === "A" && B.events[0].text === "hello from A", "B event payload wrong");
+  await assert(A.events.length === 0, "A should not echo its own send");
+
+  // History replay on late join
+  const C = new Client("C");
+  await C.connect();
+  await C.send({ type: "register", sessionId: "sC", alias: "C", pid: 0, worktree: "/tmp/C" });
+  const joinC = await C.send({ type: "join", channel: "test" });
+  await assert(joinC.history.length === 1, `C should see 1 history msg, got ${joinC.history.length}`);
+  await assert(joinC.history[0].from === "A", "history entry should be from A");
+
+  // Roster check
+  const rosterRes = await A.send({ type: "roster", channel: "test" });
+  await assert(rosterRes.roster.length === 3, `roster should be 3, got ${rosterRes.roster.length}`);
+
+  // Leave
+  await B.send({ type: "leave", channel: "test" });
+  const rosterAfter = await A.send({ type: "roster", channel: "test" });
+  await assert(rosterAfter.roster.length === 2, `roster after B leave should be 2, got ${rosterAfter.roster.length}`);
+
+  // Unknown channel error
+  try {
+    await A.send({ type: "send", channel: "nope", text: "x" });
+    await assert(false, "send to unjoined channel should error");
+  } catch (e) {
+    await assert(/not joined/.test(e.message), `expected 'not joined' error, got: ${e.message}`);
+  }
+
+  A.close(); B.close(); C.close();
+  await new Promise((r) => setTimeout(r, 200));
+  broker.kill();
+  console.log("\nALL E2E CHECKS PASSED");
+  process.exit(0);
+} catch (err) {
+  console.error("E2E FAILED:", err);
+  broker.kill();
+  process.exit(1);
+}
