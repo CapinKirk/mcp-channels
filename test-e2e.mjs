@@ -214,7 +214,10 @@ try {
 
   const rosterWithWatcher = await A.send({ type: "roster", channel: "test" });
   const watcherInRoster = rosterWithWatcher.roster.find((r) => r.sessionId === "sW");
-  await assert(!watcherInRoster, "watcher should NOT appear in roster");
+  await assert(
+    watcherInRoster,
+    "observer should appear in roster (observer = visible member with extra whisper visibility)",
+  );
 
   const wEventsBefore = W.events.length;
   await A.send({ type: "send", channel: "test", text: "broadcast for watcher" });

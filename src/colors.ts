@@ -36,24 +36,26 @@ export const ANSI = {
   c256: (code: number, s: string) => wrap(`${ESC}38;5;${code}m`, s),
 };
 
-// Curated palette: ANSI-256 codes chosen for legibility on both dark and light
-// terminal backgrounds. Excludes pure red/green/blue/white/grey to avoid
-// clashing with error/success/info semantics and default text color.
+// Curated palette of ANSI-256 mid-tone codes. Tuned for readability on BOTH
+// light and dark terminal backgrounds — earlier high-saturation choices like
+// 208 (neon orange) and 220 (lemon gold) burned the eye on light themes.
+// These hues sit in the desaturated zone of the 256-color cube where text
+// stays distinct without glaring.
 const PALETTE: number[] = [
-  39, // cyan-blue
-  208, // orange
-  141, // purple
-  76, // green-leaf
-  220, // gold
-  205, // pink
-  45, // turquoise
-  172, // amber
-  105, // violet
-  113, // mint
-  215, // peach
-  81, // sky
-  180, // tan
-  177, // mauve
+  24, // muted blue
+  31, // cyan-blue
+  36, // teal
+  60, // dusty purple
+  66, // dim teal
+  95, // rust
+  98, // dim mauve
+  130, // bronze
+  131, // soft red
+  138, // mauve-rose
+  143, // amber
+  108, // sage
+  168, // dim pink
+  173, // peach
 ];
 
 // FNV-1a 32-bit hash. Deterministic, well-distributed for short strings.
@@ -121,8 +123,13 @@ export function icon(name: IconName): string {
   return iconsEnabled ? ICON_GLYPHS[name] : "";
 }
 
+// 12-hour AM/PM format, no seconds. Drops the seconds component for
+// compactness — chat conversations are paced in minutes, not seconds.
 export function fmtTime(ms: number): string {
   const d = new Date(ms);
   const pad = (n: number) => String(n).padStart(2, "0");
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  const ampm = d.getHours() >= 12 ? "PM" : "AM";
+  let h = d.getHours() % 12;
+  if (h === 0) h = 12;
+  return `${h}:${pad(d.getMinutes())} ${ampm}`;
 }

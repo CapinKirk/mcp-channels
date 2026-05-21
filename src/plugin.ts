@@ -336,7 +336,8 @@ const TOOLS = [
   {
     name: "channel_send",
     description:
-      "Broadcast a message to every other subscriber in the channel. Fire-and-forget — peers offline at send time do not receive it (they will see it in channel_history if they join later, since broadcasts are kept in a rolling 20-message buffer). Subscribers see your message arrive as a `<channel kind=\"broadcast\" from=\"<your-alias>\">` tag in their conversation.",
+      "Broadcast a message to every other subscriber in the channel. Fire-and-forget — peers offline at send time do not receive it (they will see it in channel_history if they join later, since broadcasts are kept in a rolling 1000-message buffer). Subscribers see your message arrive as a `<channel kind=\"broadcast\" from=\"<your-alias>\">` tag in their conversation.\n\n" +
+      "USE NEWLINES (`\\n`) for multi-paragraph or structured updates. The text is delivered verbatim and rendered with paragraph breaks — without `\\n` your message becomes a wall of word-wrapped text that's hard to scan. For status updates, prefer short paragraphs separated by blank lines, e.g. `Phase 5 complete.\\n\\nNext: PO arbitrate.\\n\\nNo blockers.` instead of one long sentence.",
     inputSchema: {
       type: "object",
       properties: {
@@ -373,7 +374,8 @@ const TOOLS = [
   {
     name: "channel_whisper",
     description:
-      "Send a direct message to one specific peer inside a channel — like a Slack DM scoped to channel co-membership. Both sender and recipient must currently be in the channel. The message is delivered ONLY to the named recipient (other channel members do not see it) and is NOT stored in history (ephemeral). The recipient sees your message arrive as a `<channel kind=\"whisper\" from=\"<your-alias>\" to=\"<their-alias>\">` tag in their conversation. Use channel_roster first to confirm the target alias is present — sending to an absent alias is rejected with an error.",
+      "Send a direct message to one specific peer inside a channel — like a Slack DM scoped to channel co-membership. Both sender and recipient must currently be in the channel. The message is delivered to the named recipient and to any observers (members who joined with watch=true). It is NOT stored in history (ephemeral). The recipient sees your message arrive as a `<channel kind=\"whisper\" from=\"<your-alias>\" to=\"<their-alias>\">` tag in their conversation. Use channel_roster first to confirm the target alias is present — sending to an absent alias is rejected with an error.\n\n" +
+      "USE NEWLINES (`\\n`) for multi-line content. Newlines are preserved end-to-end.",
     inputSchema: {
       type: "object",
       properties: {
