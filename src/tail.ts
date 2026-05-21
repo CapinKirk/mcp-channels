@@ -65,6 +65,7 @@ const c = {
   green: (s: string) => (useColor ? `\x1b[32m${s}\x1b[0m` : s),
   yellow: (s: string) => (useColor ? `\x1b[33m${s}\x1b[0m` : s),
   red: (s: string) => (useColor ? `\x1b[31m${s}\x1b[0m` : s),
+  magenta: (s: string) => (useColor ? `\x1b[35m${s}\x1b[0m` : s),
 };
 
 function fmtTime(ms: number): string {
@@ -76,6 +77,12 @@ function fmtTime(ms: number): string {
 function printLine(ts: number, from: string, text: string): void {
   process.stdout.write(
     `${c.dim(fmtTime(ts))}  ${c.cyan(c.bold(from))}  ${text}\n`,
+  );
+}
+
+function printWhisper(ts: number, from: string, to: string, text: string): void {
+  process.stdout.write(
+    `${c.dim(fmtTime(ts))}  ${c.magenta(c.bold(from))} ${c.magenta("→")} ${c.magenta(c.bold(to))}  ${text}\n`,
   );
 }
 
@@ -156,6 +163,8 @@ async function main(): Promise<void> {
       }
       if (msg.type === "event") {
         printLine(msg.at, msg.from, msg.text);
+      } else if (msg.type === "whisper") {
+        printWhisper(msg.at, msg.from, msg.to, msg.text);
       } else {
         const p = pending.get(msg.reqId);
         if (!p) continue;

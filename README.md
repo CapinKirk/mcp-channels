@@ -67,18 +67,22 @@ Repeat per worktree, changing the alias. The first session to start the plugin a
 
 | Tool | Args | Description |
 |---|---|---|
-| `channel_join` | `channel`, `alias?` | Subscribe; returns roster + recent history. |
+| `channel_join` | `channel`, `alias?` | Subscribe; returns roster + recent history. Rejects if alias is already used in the channel. |
 | `channel_leave` | `channel` | Unsubscribe. |
 | `channel_list` | — | Channels this session is in, with peers. |
 | `channel_send` | `channel`, `text` | Broadcast to all other subscribers. |
+| `channel_whisper` | `channel`, `to`, `text` | Direct message to one peer in the channel. Only the recipient sees it. Not stored in history. Sender + recipient must both be in the channel. |
 | `channel_roster` | `channel` | Who is currently in the channel. |
-| `channel_history` | `channel`, `n?` | Recent messages, up to 20. |
+| `channel_history` | `channel`, `n?` | Recent broadcast messages, up to 20. Whispers are never stored. |
+| `channel_set_identity` | `alias` | Set this session's display name for all channels. Use once near session start (e.g., the feature slug this session is working on). Rejects if alias collides with another peer in any channel this session is in. |
 
 ## How inbound messages reach Claude
 
-When a peer sends, the broker pushes a `{type:"event"}` frame to every subscriber's plugin. The plugin then forwards it into the Claude session as an MCP **logging notification** with `logger: "channel:<name>"` and structured `data: {channel, from, text, at}`.
+When a peer broadcasts, the broker pushes a `{type:"event"}` frame to every other subscriber's plugin. The plugin forwards it into the Claude session as an MCP **logging notification** with `logger: "channel:<name>"` and `data: {channel, from, text, at}`.
 
-Claude Code surfaces MCP logging notifications into the session. The integration point is the single `pushChannelEvent` function at the top of `src/plugin.ts` — if a future Claude Code release exposes a dedicated channel-publish API, swap that one function.
+When a peer whispers, the broker pushes a `{type:"whisper"}` frame **only to the named recipient**. The plugin forwards it with `logger: "whisper:<channel>"` and `data: {kind: "whisper", channel, from, to, text, at}`.
+
+Claude Code surfaces MCP logging notifications into the session. The integration point is the single `pushToClaude` function at the top of `src/plugin.ts` — if a future Claude Code release exposes a dedicated channel-publish API, swap that one function.
 
 ## Watching a channel from a terminal
 

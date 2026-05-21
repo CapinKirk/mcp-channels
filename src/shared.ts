@@ -68,6 +68,14 @@ export interface ClientSetIdentity {
   alias: string;
 }
 
+export interface ClientWhisper {
+  type: "whisper";
+  reqId: number;
+  channel: string;
+  to: string;
+  text: string;
+}
+
 export type ClientMsg =
   | ClientRegister
   | ClientJoin
@@ -76,7 +84,8 @@ export type ClientMsg =
   | ClientRoster
   | ClientSend
   | ClientHistory
-  | ClientSetIdentity;
+  | ClientSetIdentity
+  | ClientWhisper;
 
 // Distributive Omit so each variant of ClientMsg keeps its own discriminator
 // (`type`) and payload fields after stripping `reqId`.
@@ -106,7 +115,16 @@ export interface BrokerEvent {
   at: number;
 }
 
-export type BrokerMsg = BrokerOk | BrokerError | BrokerEvent;
+export interface BrokerWhisperEvent {
+  type: "whisper";
+  channel: string;
+  from: string;
+  to: string;
+  text: string;
+  at: number;
+}
+
+export type BrokerMsg = BrokerOk | BrokerError | BrokerEvent | BrokerWhisperEvent;
 
 export interface ChannelMessage {
   from: string;

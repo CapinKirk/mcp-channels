@@ -49,9 +49,9 @@ class Client {
           this.buf = this.buf.slice(i + 1);
           if (!line) continue;
           const msg = JSON.parse(line);
-          if (msg.type === "event") {
+          if (msg.type === "event" || msg.type === "whisper") {
             this.events.push(msg);
-            console.log(`[${this.label}] event:`, JSON.stringify(msg));
+            console.log(`[${this.label}] ${msg.type}:`, JSON.stringify(msg));
           } else {
             const p = this.pending.get(msg.reqId);
             if (p) {
@@ -161,6 +161,43 @@ try {
     await assert(/already in use/.test(e.message), `expected join-collision error, got: ${e.message}`);
   }
   D.close();
+
+  // Whispers — bring B back into the channel so we have a known recipient.
+  await B.send({ type: "join", channel: "test" });
+  // A (now "feature-w0") whispers B.
+  const wRes = await A.send({ type: "whisper", channel: "test", to: "B", text: "secret" });
+  await assert(wRes.delivered === 1 && wRes.to === "B", `whisper result wrong: ${JSON.stringify(wRes)}`);
+  await new Promise((r) => setTimeout(r, 100));
+  const bWhispers = B.events.filter((e) => e.type === "whisper");
+  await assert(bWhispers.length === 1, `B should have 1 whisper, got ${bWhispers.length}`);
+  await assert(bWhispers[0].from === "feature-w0" && bWhispers[0].text === "secret", "B whisper payload wrong");
+  // C (still in channel) should NOT have received it.
+  const cWhispers = C.events.filter((e) => e.type === "whisper");
+  await assert(cWhispers.length === 0, `C should not have received whisper, got ${cWhispers.length}`);
+
+  // Whisper to non-member: A whispers ghost
+  try {
+    await A.send({ type: "whisper", channel: "test", to: "ghost", text: "anybody?" });
+    await assert(false, "whisper to non-member should error");
+  } catch (e) {
+    await assert(/no peer "ghost"/.test(e.message), `expected ghost error, got: ${e.message}`);
+  }
+
+  // Whisper from non-joined channel
+  try {
+    await A.send({ type: "whisper", channel: "other", to: "B", text: "x" });
+    await assert(false, "whisper from unjoined channel should error");
+  } catch (e) {
+    await assert(/not joined/.test(e.message), `expected unjoined error, got: ${e.message}`);
+  }
+
+  // Whisper to self
+  try {
+    await A.send({ type: "whisper", channel: "test", to: "feature-w0", text: "x" });
+    await assert(false, "whisper to self should error");
+  } catch (e) {
+    await assert(/self/.test(e.message), `expected self-whisper error, got: ${e.message}`);
+  }
 
   A.close(); B.close(); C.close();
   await new Promise((r) => setTimeout(r, 200));

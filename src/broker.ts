@@ -262,6 +262,51 @@ function handleMessage(client: Client, msg: ClientMsg): void {
       return;
     }
 
+    case "whisper": {
+      const ch = channels.get(msg.channel);
+      if (!ch || !ch.members.has(client.id)) {
+        send(client, {
+          type: "error",
+          reqId: msg.reqId,
+          message: `not joined to channel: ${msg.channel}`,
+        });
+        return;
+      }
+      if (msg.to === client.alias) {
+        send(client, { type: "error", reqId: msg.reqId, message: "cannot whisper to self" });
+        return;
+      }
+      let target: Client | undefined;
+      for (const memberId of ch.members) {
+        if (memberId === client.id) continue;
+        const peer = clients.get(memberId);
+        if (peer && peer.alias === msg.to) {
+          target = peer;
+          break;
+        }
+      }
+      if (!target) {
+        send(client, {
+          type: "error",
+          reqId: msg.reqId,
+          message: `no peer "${msg.to}" in channel "${msg.channel}"`,
+        });
+        return;
+      }
+      const at = Date.now();
+      send(target, {
+        type: "whisper",
+        channel: msg.channel,
+        from: client.alias,
+        to: msg.to,
+        text: msg.text,
+        at,
+      });
+      log(`whisper in ${msg.channel}: ${client.alias} → ${msg.to}`);
+      send(client, { type: "ok", reqId: msg.reqId, data: { delivered: 1, to: msg.to } });
+      return;
+    }
+
     case "history": {
       const ch = channels.get(msg.channel);
       if (!ch) {

@@ -20,9 +20,15 @@ import {
   BROKER_DIR,
   BROKER_SOCK,
   HISTORY_LIMIT,
+  type BrokerEvent,
   type BrokerMsg,
+  type BrokerWhisperEvent,
   type ClientMsgInit,
 } from "./shared.js";
+
+type InboundPush =
+  | (Omit<BrokerEvent, "type"> & { kind: "broadcast" })
+  | (Omit<BrokerWhisperEvent, "type"> & { kind: "whisper" });
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -41,7 +47,7 @@ class BrokerClient {
   private buf = "";
   private nextReqId = 1;
   private pending = new Map<number, PendingRequest>();
-  private onEvent: (evt: { channel: string; from: string; text: string; at: number }) => void;
+  private onPush: (push: InboundPush) => void;
   private connecting: Promise<void> | null = null;
 
   readonly sessionId: string;
@@ -49,11 +55,11 @@ class BrokerClient {
   alias: string;
 
   constructor(opts: {
-    onEvent: (evt: { channel: string; from: string; text: string; at: number }) => void;
+    onPush: (push: InboundPush) => void;
     alias: string;
     worktree: string;
   }) {
-    this.onEvent = opts.onEvent;
+    this.onPush = opts.onPush;
     this.alias = opts.alias;
     this.worktree = opts.worktree;
     this.sessionId = `${hostname()}-${process.pid}-${randomUUID().slice(0, 8)}`;
@@ -123,7 +129,24 @@ class BrokerClient {
 
   private onMsg(msg: BrokerMsg): void {
     if (msg.type === "event") {
-      this.onEvent({ channel: msg.channel, from: msg.from, text: msg.text, at: msg.at });
+      this.onPush({
+        kind: "broadcast",
+        channel: msg.channel,
+        from: msg.from,
+        text: msg.text,
+        at: msg.at,
+      });
+      return;
+    }
+    if (msg.type === "whisper") {
+      this.onPush({
+        kind: "whisper",
+        channel: msg.channel,
+        from: msg.from,
+        to: msg.to,
+        text: msg.text,
+        at: msg.at,
+      });
       return;
     }
     const p = this.pending.get(msg.reqId);
@@ -202,30 +225,44 @@ const server = new Server(
   { capabilities: { tools: {}, logging: {} } },
 );
 
-// Push inbound channel events into the Claude session. MCP logging
+// Push inbound channel pushes into the Claude session. MCP logging
 // notifications are the standard surface that Claude Code listens on for
 // channel-style pushes; if a future Claude Code release exposes a dedicated
 // channel-publish API, swap this single function.
-function pushChannelEvent(evt: { channel: string; from: string; text: string; at: number }): void {
-  const payload = {
-    channel: evt.channel,
-    from: evt.from,
-    text: evt.text,
-    at: new Date(evt.at).toISOString(),
-  };
-  server
-    .sendLoggingMessage({
-      level: "info",
-      logger: `channel:${evt.channel}`,
-      data: payload,
-    })
-    .catch(() => {
-      // session may not be ready; drop silently
-    });
+function pushToClaude(push: InboundPush): void {
+  if (push.kind === "broadcast") {
+    server
+      .sendLoggingMessage({
+        level: "info",
+        logger: `channel:${push.channel}`,
+        data: {
+          channel: push.channel,
+          from: push.from,
+          text: push.text,
+          at: new Date(push.at).toISOString(),
+        },
+      })
+      .catch(() => undefined);
+  } else {
+    server
+      .sendLoggingMessage({
+        level: "info",
+        logger: `whisper:${push.channel}`,
+        data: {
+          kind: "whisper",
+          channel: push.channel,
+          from: push.from,
+          to: push.to,
+          text: push.text,
+          at: new Date(push.at).toISOString(),
+        },
+      })
+      .catch(() => undefined);
+  }
 }
 
 const broker = new BrokerClient({
-  onEvent: pushChannelEvent,
+  onPush: pushToClaude,
   alias: defaultAlias,
   worktree: process.cwd(),
 });
@@ -306,6 +343,21 @@ const TOOLS = [
     },
   },
   {
+    name: "channel_whisper",
+    description:
+      "Send a direct message to one specific peer inside a channel. Both sender and recipient must currently be in the channel. The message is not stored in history and is delivered only to the named recipient (other channel members do not see it). Fire-and-forget — if the recipient is offline at send-time, the whisper is rejected. Use channel_roster first to confirm the target alias is present.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel: { type: "string" },
+        to: { type: "string", description: "The recipient's alias as shown in channel_roster." },
+        text: { type: "string" },
+      },
+      required: ["channel", "to", "text"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "channel_set_identity",
     description:
       "Set this session's display name (alias) for all channels. Call once near session start so peers see a meaningful identity (e.g., the feature slug this session is working on) instead of the worktree-derived default. Fails if the alias collides with another peer in any channel this session is already in.",
@@ -375,6 +427,14 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const n = args.n ? Number(args.n) : undefined;
         if (!channel) return err("channel is required");
         const data = await broker.call({ type: "history", channel, n });
+        return ok(data);
+      }
+      case "channel_whisper": {
+        const channel = String(args.channel || "");
+        const to = String(args.to || "");
+        const text = String(args.text || "");
+        if (!channel || !to || !text) return err("channel, to, and text are required");
+        const data = await broker.call({ type: "whisper", channel, to, text });
         return ok(data);
       }
       case "channel_set_identity": {
