@@ -189,7 +189,7 @@ function wrap(text: string, width: number): string[] {
     const words = rawLine.split(/(\s+)/);
     let cur = "";
     for (const w of words) {
-      if (cur.length + w.length <= width) {
+      if (visibleLen(cur) + visibleLen(w) <= width) {
         cur += w;
       } else if (w.trim() === "") {
         if (cur) {
@@ -197,12 +197,21 @@ function wrap(text: string, width: number): string[] {
           cur = "";
         }
       } else if (cur === "") {
-        let rest = w;
-        while (rest.length > width) {
-          out.push(rest.slice(0, width));
-          rest = rest.slice(width);
+        // Single word wider than the box — hard-break by code point so we
+        // never split a multi-unit emoji across the boundary.
+        let chars = [...w];
+        while (true) {
+          let acc = "";
+          while (chars.length && visibleLen(acc) + codePointDisplay(chars[0]) <= width) {
+            acc += chars.shift();
+          }
+          if (chars.length) {
+            out.push(acc);
+          } else {
+            cur = acc;
+            break;
+          }
         }
-        cur = rest;
       } else {
         out.push(cur);
         cur = w.trimStart();
@@ -211,6 +220,10 @@ function wrap(text: string, width: number): string[] {
     if (cur) out.push(cur);
   }
   return out;
+}
+
+function codePointDisplay(ch: string): number {
+  return visibleLen(ch);
 }
 
 function padRight(s: string, target: number): string {
@@ -223,28 +236,36 @@ function padLeft(s: string, target: number): string {
   return v >= target ? s : " ".repeat(target - v) + s;
 }
 
-// Truncate a string (which may contain ANSI escapes) so its VISIBLE length
-// fits in `width`. Best-effort — clips at first overflow.
+// Truncate a string (which may contain ANSI escapes) so its display width
+// fits in `width`. Code-point aware so multi-unit emoji aren't split; counts
+// terminal columns (wide chars = 2) via visibleLen on each glyph.
 function clipVisible(s: string, width: number): string {
   if (visibleLen(s) <= width) return s;
-  // Walk character by character, counting visible chars.
-  let visCount = 0;
+  let cols = 0;
   let result = "";
   let i = 0;
-  while (i < s.length && visCount < width) {
+  while (i < s.length) {
     if (s[i] === "\x1b" && s[i + 1] === "[") {
-      // Copy ANSI escape sequence as-is.
       const end = s.indexOf("m", i);
       if (end < 0) break;
       result += s.slice(i, end + 1);
       i = end + 1;
-    } else {
-      result += s[i];
-      i++;
-      visCount++;
+      continue;
     }
+    // Take a full code point (handles surrogate pairs) plus a trailing VS16.
+    const cp = s.codePointAt(i)!;
+    let glyph = String.fromCodePoint(cp);
+    let advance = cp > 0xffff ? 2 : 1;
+    if (s.codePointAt(i + advance) === 0xfe0f) {
+      glyph += "️";
+      advance += 1;
+    }
+    const gw = visibleLen(glyph);
+    if (cols + gw > width) break;
+    result += glyph;
+    cols += gw;
+    i += advance;
   }
-  // Reset style at end so we don't leak color into the rest of the line.
   return result + RESET;
 }
 
@@ -266,7 +287,7 @@ function renderMessageBlock(f: Frame, isSelf: boolean): string[] {
     Math.min(BOX_MAX_WIDTH, w - SIDE_MARGIN * 2 - BOX_PAD * 2 - 2),
   );
   const wrapped = wrap(f.text, innerCap);
-  const longest = wrapped.reduce((m, l) => Math.max(m, l.length), 0);
+  const longest = wrapped.reduce((m, l) => Math.max(m, visibleLen(l)), 0);
   const inner = Math.max(BOX_MIN_WIDTH, Math.min(innerCap, longest));
   const barWidth = inner + BOX_PAD * 2;
   const boxOuter = barWidth + 2; // include corner glyphs

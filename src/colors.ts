@@ -89,9 +89,75 @@ export function paintChannel(channel: string): string {
   return colorEnabled ? `${ESC}38;5;${code}m${tag}${RESET}` : tag;
 }
 
-// Visible character width (ignoring ANSI escapes).
+// Display width of a single code point in terminal columns: 0 (combining /
+// zero-width), 2 (wide: emoji, CJK), or 1 (everything else). Approximation —
+// covers the common cases (emoji, CJK) without a wcwidth dependency. ZWJ
+// emoji sequences (e.g. multi-person family glyphs) are over-counted, but
+// those are rare in chat traffic.
+function codePointWidth(cp: number): number {
+  if (cp === 0) return 0;
+  // Zero-width: combining marks, variation selectors, ZWJ, zero-width spaces.
+  if (
+    (cp >= 0x0300 && cp <= 0x036f) ||
+    (cp >= 0x1ab0 && cp <= 0x1aff) ||
+    (cp >= 0x1dc0 && cp <= 0x1dff) ||
+    (cp >= 0x200b && cp <= 0x200f) ||
+    cp === 0x2060 ||
+    (cp >= 0xfe00 && cp <= 0xfe0f) || // variation selectors (incl. VS16)
+    (cp >= 0xfe20 && cp <= 0xfe2f)
+  ) {
+    return 0;
+  }
+  // Wide (2-column): CJK blocks + emoji ranges.
+  if (
+    (cp >= 0x1100 && cp <= 0x115f) || // Hangul Jamo
+    (cp >= 0x2e80 && cp <= 0x303e) || // CJK radicals .. punctuation
+    (cp >= 0x3041 && cp <= 0x33ff) || // Hiragana .. CJK compat
+    (cp >= 0x3400 && cp <= 0x4dbf) || // CJK ext A
+    (cp >= 0x4e00 && cp <= 0x9fff) || // CJK unified
+    (cp >= 0xa000 && cp <= 0xa4cf) || // Yi
+    (cp >= 0xac00 && cp <= 0xd7a3) || // Hangul syllables
+    (cp >= 0xf900 && cp <= 0xfaff) || // CJK compat ideographs
+    (cp >= 0xfe30 && cp <= 0xfe4f) || // CJK compat forms
+    (cp >= 0xff00 && cp <= 0xff60) || // fullwidth forms
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    cp === 0x231a || cp === 0x231b || // ⌚ ⌛
+    (cp >= 0x23e9 && cp <= 0x23f3) || // ⏩ .. ⏳ media/clock emoji
+    (cp >= 0x23f8 && cp <= 0x23fa) ||
+    (cp >= 0x25fd && cp <= 0x25fe) || // ◽ ◾
+    (cp >= 0x2600 && cp <= 0x26ff) || // misc symbols (☀ ⚠ ⛔ …)
+    (cp >= 0x2700 && cp <= 0x27bf) || // dingbats (✂ ✅ ✈ ✏ …)
+    cp === 0x2b1b || cp === 0x2b1c || cp === 0x2b50 || cp === 0x2b55 ||
+    (cp >= 0x1f000 && cp <= 0x1f02f) || // mahjong
+    (cp >= 0x1f0a0 && cp <= 0x1f0ff) || // playing cards
+    (cp >= 0x1f100 && cp <= 0x1f1ff) || // enclosed + regional indicators
+    (cp >= 0x1f200 && cp <= 0x1f2ff) ||
+    (cp >= 0x1f300 && cp <= 0x1faff) // main emoji + symbols & pictographs
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+// Visible terminal-column width of a string, ignoring ANSI escapes and
+// accounting for wide (emoji/CJK) and zero-width characters. A base character
+// immediately followed by VS16 (U+FE0F) is promoted to width 2 (emoji
+// presentation), which catches text-default symbols rendered as emoji.
 export function visibleLen(s: string): number {
-  return s.replace(/\x1b\[[0-9;]*m/g, "").length;
+  const stripped = s.replace(/\x1b\[[0-9;]*m/g, "");
+  const chars = [...stripped];
+  let w = 0;
+  for (let i = 0; i < chars.length; i++) {
+    const cp = chars[i].codePointAt(0) ?? 0;
+    const next = i + 1 < chars.length ? chars[i + 1].codePointAt(0) ?? 0 : 0;
+    if (cp === 0xfe0f) continue; // VS16 counted via its base char below
+    if (next === 0xfe0f) {
+      w += 2; // base + VS16 → emoji presentation
+      continue;
+    }
+    w += codePointWidth(cp);
+  }
+  return w;
 }
 
 // Repeat a single character n times.
