@@ -653,6 +653,9 @@ async function main(): Promise<void> {
 
   process.on("SIGINT", () => shutdown(0));
   process.on("SIGTERM", () => shutdown(0));
+  // Terminal window closed → SIGHUP. Leave the channel cleanly so the broker
+  // frees the alias immediately instead of holding it for the grace window.
+  process.on("SIGHUP", () => shutdown(0));
   process.on("uncaughtException", (err) => {
     process.stdin.setRawMode?.(false);
     out(MOUSE_OFF);

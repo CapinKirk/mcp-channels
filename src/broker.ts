@@ -27,6 +27,12 @@ interface Client {
   pid: number;
   channels: Set<string>;
   registered: boolean;
+  // Set true the instant the socket closes, before the grace-period cleanup
+  // timer fires. A `closing` client is a zombie holding its alias/membership
+  // until cleanup; alias-collision checks evict it on demand so a returning
+  // client (e.g. the same person reopening their chat terminal) can reclaim
+  // the alias without waiting out the grace window.
+  closing: boolean;
 }
 
 interface Channel {
@@ -99,6 +105,25 @@ function send(client: Client, msg: BrokerMsg): void {
   }
 }
 
+// Immediately remove a client from all its channels and the clients map.
+// Used both by the grace-period cleanup and by on-demand eviction of zombie
+// (closing) clients during alias-collision checks. Any pending grace timer
+// for this client becomes a no-op (its guard checks clients.has(id)).
+function evictClient(client: Client): void {
+  for (const name of client.channels) {
+    const ch = channels.get(name);
+    if (!ch) continue;
+    const wasMember = ch.members.delete(client.id);
+    ch.observers.delete(client.id);
+    ch.joinedAt.delete(client.id);
+    scheduleChannelEvictionIfEmpty(name);
+    if (wasMember) broadcastRosterUpdate(ch, "leave", client.alias, client.id);
+  }
+  client.channels.clear();
+  clients.delete(client.id);
+  log(`evicted ${client.id} (${client.alias})`);
+}
+
 function aliasCollides(
   channelName: string,
   alias: string,
@@ -106,10 +131,18 @@ function aliasCollides(
 ): { collides: boolean; with?: string } {
   const ch = channels.get(channelName);
   if (!ch) return { collides: false };
-  for (const memberId of ch.members) {
+  // Snapshot members — evictClient mutates ch.members mid-iteration.
+  for (const memberId of [...ch.members]) {
     if (memberId === excludingClientId) continue;
     const peer = clients.get(memberId);
-    if (peer && peer.alias === alias) return { collides: true, with: peer.sessionId };
+    if (!peer || peer.alias !== alias) continue;
+    // A zombie holder (socket already closed, pending grace cleanup) shouldn't
+    // block a returning client — evict it now and let the join proceed.
+    if (peer.closing) {
+      evictClient(peer);
+      continue;
+    }
+    return { collides: true, with: peer.sessionId };
   }
   return { collides: false };
 }
@@ -395,6 +428,7 @@ function onConnection(socket: Socket): void {
     pid: 0,
     channels: new Set(),
     registered: false,
+    closing: false,
   };
   clients.set(id, client);
   log(`client connected: ${id}`);
@@ -417,22 +451,13 @@ function onConnection(socket: Socket): void {
   });
 
   const cleanup = () => {
+    // Mark the client a zombie immediately so alias-collision checks can evict
+    // it on demand before the grace window elapses.
+    client.closing = true;
     if (!clients.has(id)) return;
     setTimeout(() => {
-      if (!clients.has(id)) return;
-      for (const name of client.channels) {
-        const ch = channels.get(name);
-        if (!ch) continue;
-        const wasMember = ch.members.delete(id);
-        ch.observers.delete(id);
-        ch.joinedAt.delete(id);
-        scheduleChannelEvictionIfEmpty(name);
-        if (wasMember) {
-          broadcastRosterUpdate(ch, "leave", client.alias, id);
-        }
-      }
-      clients.delete(id);
-      log(`client gone: ${id} (${client.alias})`);
+      if (!clients.has(id)) return; // already evicted on-demand
+      evictClient(client);
     }, CLIENT_GRACE_MS);
   };
 

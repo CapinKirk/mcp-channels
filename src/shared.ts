@@ -4,8 +4,11 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-export const BROKER_DIR = join(homedir(), ".claude-channels");
-export const BROKER_SOCK = join(BROKER_DIR, "broker.sock");
+// All broker state lives under BROKER_DIR. Override with MCP_CHANNELS_DIR to
+// run an isolated broker (e.g. tests) that won't touch the user's live
+// ~/.claude-channels socket. MCP_CHANNELS_SOCK overrides just the socket path.
+export const BROKER_DIR = process.env.MCP_CHANNELS_DIR || join(homedir(), ".claude-channels");
+export const BROKER_SOCK = process.env.MCP_CHANNELS_SOCK || join(BROKER_DIR, "broker.sock");
 export const BROKER_PID = join(BROKER_DIR, "broker.pid");
 export const BROKER_LOG = join(BROKER_DIR, "broker.log");
 

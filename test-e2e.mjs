@@ -3,21 +3,28 @@
 
 import { spawn } from "node:child_process";
 import { Socket } from "node:net";
-import { existsSync, unlinkSync } from "node:fs";
+import { existsSync, unlinkSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { homedir } from "node:os";
+import { tmpdir } from "node:os";
 
-const SOCK = join(homedir(), ".claude-channels", "broker.sock");
-const PID = join(homedir(), ".claude-channels", "broker.pid");
+// Isolated broker dir so the test never touches a live ~/.claude-channels
+// broker (which real agents may be using). The spawned broker inherits these
+// env vars; clients connect to the same isolated socket.
+const TEST_DIR = join(tmpdir(), `mcp-channels-test-${process.pid}`);
+process.env.MCP_CHANNELS_DIR = TEST_DIR;
+const SOCK = join(TEST_DIR, "broker.sock");
 
 function clean() {
-  if (existsSync(SOCK)) try { unlinkSync(SOCK); } catch {}
-  if (existsSync(PID)) try { unlinkSync(PID); } catch {}
+  try { rmSync(TEST_DIR, { recursive: true, force: true }); } catch {}
 }
 
 clean();
+mkdirSync(TEST_DIR, { recursive: true });
 
-const broker = spawn("node", ["dist/broker.js"], { stdio: "inherit" });
+const broker = spawn("node", ["dist/broker.js"], {
+  stdio: "inherit",
+  env: { ...process.env, MCP_CHANNELS_DIR: TEST_DIR },
+});
 
 async function waitForSocket() {
   const start = Date.now();
@@ -269,14 +276,40 @@ try {
     `watcher should receive roster_update events; got ${W.rosterUpdates.length}`,
   );
 
+  // ---------- alias reclaim after disconnect ------------------------------
+  // A returning client must be able to reclaim its alias immediately after a
+  // disconnect, without waiting out the 30s grace window — the broker evicts
+  // the zombie holder on collision.
+  const X1 = new Client("X1");
+  await X1.connect();
+  await X1.send({ type: "register", sessionId: "sX1", alias: "ghost", pid: 0, worktree: "/tmp/X" });
+  await X1.send({ type: "join", channel: "reclaim" });
+  X1.close(); // simulate terminal-close: socket drops, broker marks zombie
+  await new Promise((r) => setTimeout(r, 100));
+
+  const X2 = new Client("X2");
+  await X2.connect();
+  await X2.send({ type: "register", sessionId: "sX2", alias: "ghost", pid: 0, worktree: "/tmp/X" });
+  let reclaimed = false;
+  try {
+    await X2.send({ type: "join", channel: "reclaim", alias: "ghost" });
+    reclaimed = true;
+  } catch (e) {
+    reclaimed = false;
+  }
+  await assert(reclaimed, "returning client should reclaim 'ghost' alias immediately after disconnect");
+  X2.close();
+
   W.close();
   A.close(); B.close(); C.close();
   await new Promise((r) => setTimeout(r, 200));
   broker.kill();
+  clean();
   console.log("\nALL E2E CHECKS PASSED");
   process.exit(0);
 } catch (err) {
   console.error("E2E FAILED:", err);
   broker.kill();
+  clean();
   process.exit(1);
 }
