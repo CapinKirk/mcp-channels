@@ -85,6 +85,21 @@ function send(client: Client, msg: BrokerMsg): void {
   }
 }
 
+function aliasCollides(
+  channelName: string,
+  alias: string,
+  excludingClientId: string,
+): { collides: boolean; with?: string } {
+  const ch = channels.get(channelName);
+  if (!ch) return { collides: false };
+  for (const memberId of ch.members) {
+    if (memberId === excludingClientId) continue;
+    const peer = clients.get(memberId);
+    if (peer && peer.alias === alias) return { collides: true, with: peer.sessionId };
+  }
+  return { collides: false };
+}
+
 function rosterOf(channel: Channel): RosterEntry[] {
   const out: RosterEntry[] = [];
   for (const clientId of channel.members) {
@@ -118,6 +133,22 @@ function handleMessage(client: Client, msg: ClientMsg): void {
         send(client, { type: "error", reqId: msg.reqId, message: "must register before join" });
         return;
       }
+      const proposedAlias = msg.alias ?? client.alias;
+      // Reject if the alias is already taken by another client in this channel,
+      // or in any channel this client is currently in (a join with a new alias
+      // is effectively changing the session identity).
+      const channelsToCheck = new Set<string>([msg.channel, ...client.channels]);
+      for (const name of channelsToCheck) {
+        const hit = aliasCollides(name, proposedAlias, client.id);
+        if (hit.collides) {
+          send(client, {
+            type: "error",
+            reqId: msg.reqId,
+            message: `alias "${proposedAlias}" is already in use in channel "${name}"`,
+          });
+          return;
+        }
+      }
       if (msg.alias) client.alias = msg.alias;
       const ch = getOrCreateChannel(msg.channel);
       ch.members.add(client.id);
@@ -133,6 +164,34 @@ function handleMessage(client: Client, msg: ClientMsg): void {
           history: ch.history.slice(-HISTORY_LIMIT),
         },
       });
+      return;
+    }
+
+    case "set_identity": {
+      if (!client.registered) {
+        send(client, { type: "error", reqId: msg.reqId, message: "must register before set_identity" });
+        return;
+      }
+      if (!msg.alias) {
+        send(client, { type: "error", reqId: msg.reqId, message: "alias is required" });
+        return;
+      }
+      // Validate across every channel this client is in — all-or-nothing.
+      for (const name of client.channels) {
+        const hit = aliasCollides(name, msg.alias, client.id);
+        if (hit.collides) {
+          send(client, {
+            type: "error",
+            reqId: msg.reqId,
+            message: `alias "${msg.alias}" is already in use in channel "${name}"`,
+          });
+          return;
+        }
+      }
+      const previous = client.alias;
+      client.alias = msg.alias;
+      log(`identity: ${previous} → ${msg.alias} (session ${client.sessionId})`);
+      send(client, { type: "ok", reqId: msg.reqId, data: { alias: msg.alias, previous } });
       return;
     }
 

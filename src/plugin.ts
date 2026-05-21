@@ -305,6 +305,19 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "channel_set_identity",
+    description:
+      "Set this session's display name (alias) for all channels. Call once near session start so peers see a meaningful identity (e.g., the feature slug this session is working on) instead of the worktree-derived default. Fails if the alias collides with another peer in any channel this session is already in.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        alias: { type: "string", minLength: 1 },
+      },
+      required: ["alias"],
+      additionalProperties: false,
+    },
+  },
 ] as const;
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
@@ -362,6 +375,13 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const n = args.n ? Number(args.n) : undefined;
         if (!channel) return err("channel is required");
         const data = await broker.call({ type: "history", channel, n });
+        return ok(data);
+      }
+      case "channel_set_identity": {
+        const alias = String(args.alias || "");
+        if (!alias) return err("alias is required");
+        const data = await broker.call({ type: "set_identity", alias });
+        broker.alias = alias;
         return ok(data);
       }
       default:

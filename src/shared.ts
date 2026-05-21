@@ -62,6 +62,12 @@ export interface ClientHistory {
   n?: number;
 }
 
+export interface ClientSetIdentity {
+  type: "set_identity";
+  reqId: number;
+  alias: string;
+}
+
 export type ClientMsg =
   | ClientRegister
   | ClientJoin
@@ -69,7 +75,8 @@ export type ClientMsg =
   | ClientList
   | ClientRoster
   | ClientSend
-  | ClientHistory;
+  | ClientHistory
+  | ClientSetIdentity;
 
 // Distributive Omit so each variant of ClientMsg keeps its own discriminator
 // (`type`) and payload fields after stripping `reqId`.

@@ -135,6 +135,33 @@ try {
     await assert(/not joined/.test(e.message), `expected 'not joined' error, got: ${e.message}`);
   }
 
+  // set_identity success path
+  const setRes = await A.send({ type: "set_identity", alias: "feature-w0" });
+  await assert(setRes.alias === "feature-w0" && setRes.previous === "A", "set_identity should return new + previous");
+  const rosterAfterRename = await C.send({ type: "roster", channel: "test" });
+  const aRow = rosterAfterRename.roster.find((r) => r.sessionId === "sA");
+  await assert(aRow?.alias === "feature-w0", `A should now appear as feature-w0, got ${aRow?.alias}`);
+
+  // set_identity collision: C tries to claim A's new alias
+  try {
+    await C.send({ type: "set_identity", alias: "feature-w0" });
+    await assert(false, "set_identity should reject collision");
+  } catch (e) {
+    await assert(/already in use/.test(e.message), `expected collision error, got: ${e.message}`);
+  }
+
+  // join collision: a 4th client D tries to join "test" as "feature-w0"
+  const D = new Client("D");
+  await D.connect();
+  await D.send({ type: "register", sessionId: "sD", alias: "D", pid: 0, worktree: "/tmp/D" });
+  try {
+    await D.send({ type: "join", channel: "test", alias: "feature-w0" });
+    await assert(false, "join with colliding alias should reject");
+  } catch (e) {
+    await assert(/already in use/.test(e.message), `expected join-collision error, got: ${e.message}`);
+  }
+  D.close();
+
   A.close(); B.close(); C.close();
   await new Promise((r) => setTimeout(r, 200));
   broker.kill();
