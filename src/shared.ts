@@ -12,10 +12,17 @@ export const BROKER_SOCK = process.env.MCP_CHANNELS_SOCK || join(BROKER_DIR, "br
 export const BROKER_PID = join(BROKER_DIR, "broker.pid");
 export const BROKER_LOG = join(BROKER_DIR, "broker.log");
 
-// In-memory rolling history per channel. Bumped to 1000 so a fresh chat
-// session can read effectively "all" prior broadcast traffic (memory cost is
-// trivial — ~100 bytes per entry). History does not survive broker restart.
-export const HISTORY_LIMIT = 1000;
+// In-memory rolling history per channel. Bumped to 10000 for the paginated-
+// history era so archives have substantial recall; broker memory cost is
+// trivial (~100 bytes per entry × 10k = ~1 MB per channel). History does not
+// survive broker restart (persistence is roadmap).
+export const HISTORY_LIMIT = 10000;
+// Subchannels are usually more focused — smaller buffer cap.
+export const SUBCHANNEL_HISTORY_LIMIT = 5000;
+// Default messages returned on channel_join when history_n is not specified.
+// Aggressive default to save input tokens on busy channels; chat / tail
+// clients explicitly pass HISTORY_LIMIT to get the full dump.
+export const DEFAULT_JOIN_HISTORY_N = 10;
 export const EMPTY_CHANNEL_TTL_MS = 5 * 60 * 1000;
 export const CLIENT_GRACE_MS = 30 * 1000;
 
@@ -40,6 +47,10 @@ export interface ClientJoin {
   // roster output and does not appear to other members. Used by the chat CLI
   // to enable a god-mode observer view for debugging agent conversations.
   watch?: boolean;
+  // Cap how many recent broadcasts the broker replays on join (default
+  // HISTORY_LIMIT). Agents should pass a small number (or 0) to skip the
+  // history dump and avoid burning input tokens on context they don't need.
+  history_n?: number;
 }
 
 export interface ClientLeave {
@@ -70,6 +81,13 @@ export interface ClientHistory {
   type: "history";
   reqId: number;
   channel: string;
+  // Cursor-based pagination. `before: S` returns messages with seq < S
+  // (newest-first); `after: S` returns messages with seq > S (oldest-first).
+  // With neither, returns the newest tail. `limit` caps each response.
+  // `n` is kept as a back-compat alias for `limit`.
+  before?: number;
+  after?: number;
+  limit?: number;
   n?: number;
 }
 
@@ -124,6 +142,7 @@ export interface BrokerEvent {
   from: string;
   text: string;
   at: number;
+  seq: number;
 }
 
 export interface BrokerWhisperEvent {
@@ -154,6 +173,7 @@ export type BrokerMsg =
   | BrokerRosterUpdate;
 
 export interface ChannelMessage {
+  seq: number;
   from: string;
   text: string;
   at: number;

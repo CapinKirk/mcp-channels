@@ -10,6 +10,7 @@ import {
   BROKER_PID,
   BROKER_LOG,
   HISTORY_LIMIT,
+  DEFAULT_JOIN_HISTORY_N,
   EMPTY_CHANNEL_TTL_MS,
   CLIENT_GRACE_MS,
   type BrokerMsg,
@@ -17,6 +18,11 @@ import {
   type ClientMsg,
   type RosterEntry,
 } from "./shared.js";
+
+// Max messages returned in a single channel_history request. Pagination is
+// the agent's tool for going further.
+const HISTORY_PAGE_MAX = 200;
+const HISTORY_PAGE_DEFAULT = 20;
 
 interface Client {
   id: string;
@@ -47,6 +53,11 @@ interface Channel {
   // both observe everything and participate.
   observers: Set<string>;
   history: ChannelMessage[];
+  // Monotonic counter incremented on every event in this channel's hierarchy
+  // (parent broadcast today; subchannel sends will also tick it in commit 2).
+  // Used to stamp `seq` on each ChannelMessage and to drive subchannel
+  // archive starvation in commit 3.
+  globalSeq: number;
   evictTimer?: NodeJS.Timeout;
   joinedAt: Map<string, number>;
 }
@@ -73,6 +84,7 @@ function getOrCreateChannel(name: string): Channel {
       members: new Set(),
       observers: new Set(),
       history: [],
+      globalSeq: 0,
       joinedAt: new Map(),
     };
     channels.set(name, ch);
@@ -231,6 +243,12 @@ function handleMessage(client: Client, msg: ClientMsg): void {
         `${client.alias} joined ${msg.channel}${msg.watch === true ? " (observing)" : ""} ` +
           `(members=${ch.members.size}, observers=${ch.observers.size})`,
       );
+      // Honor history_n on the join response. Default is small
+      // (DEFAULT_JOIN_HISTORY_N=10) to save input tokens on busy channels;
+      // chat/tail callers explicitly pass HISTORY_LIMIT to get the full dump.
+      const requestedHistoryN =
+        typeof msg.history_n === "number" ? msg.history_n : DEFAULT_JOIN_HISTORY_N;
+      const cappedHistoryN = Math.max(0, Math.min(requestedHistoryN, HISTORY_LIMIT));
       send(client, {
         type: "ok",
         reqId: msg.reqId,
@@ -238,7 +256,7 @@ function handleMessage(client: Client, msg: ClientMsg): void {
           channel: msg.channel,
           watch: msg.watch === true,
           roster: rosterOf(ch),
-          history: ch.history.slice(-HISTORY_LIMIT),
+          history: cappedHistoryN === 0 ? [] : ch.history.slice(-cappedHistoryN),
         },
       });
       broadcastRosterUpdate(ch, "join", client.alias, client.id);
@@ -320,7 +338,13 @@ function handleMessage(client: Client, msg: ClientMsg): void {
         });
         return;
       }
-      const entry: ChannelMessage = { from: client.alias, text: msg.text, at: Date.now() };
+      ch.globalSeq++;
+      const entry: ChannelMessage = {
+        seq: ch.globalSeq,
+        from: client.alias,
+        text: msg.text,
+        at: Date.now(),
+      };
       ch.history.push(entry);
       if (ch.history.length > HISTORY_LIMIT) {
         ch.history.splice(0, ch.history.length - HISTORY_LIMIT);
@@ -331,6 +355,7 @@ function handleMessage(client: Client, msg: ClientMsg): void {
         from: client.alias,
         text: msg.text,
         at: entry.at,
+        seq: entry.seq,
       };
       let delivered = 0;
       for (const memberId of ch.members) {
@@ -340,8 +365,8 @@ function handleMessage(client: Client, msg: ClientMsg): void {
         send(peer, frame);
         delivered++;
       }
-      log(`send to ${msg.channel} from ${client.alias} → ${delivered} peer(s)`);
-      send(client, { type: "ok", reqId: msg.reqId, data: { delivered } });
+      log(`send to ${msg.channel} seq=${entry.seq} from ${client.alias} → ${delivered} peer(s)`);
+      send(client, { type: "ok", reqId: msg.reqId, data: { delivered, seq: entry.seq } });
       return;
     }
 
@@ -405,14 +430,45 @@ function handleMessage(client: Client, msg: ClientMsg): void {
         send(client, { type: "error", reqId: msg.reqId, message: `unknown channel: ${msg.channel}` });
         return;
       }
-      const n = Math.min(msg.n ?? HISTORY_LIMIT, HISTORY_LIMIT);
-      send(client, { type: "ok", reqId: msg.reqId, data: { history: ch.history.slice(-n) } });
+      // Cursor pagination. `before: S` → tail of messages with seq < S
+      // (newest-first orientation). `after: S` → head of messages with
+      // seq > S (oldest-first). Neither → tail-N newest. `n` is the legacy
+      // alias for `limit`.
+      const limit = Math.max(
+        1,
+        Math.min(HISTORY_PAGE_MAX, msg.limit ?? msg.n ?? HISTORY_PAGE_DEFAULT),
+      );
+      let messages: ChannelMessage[];
+      let hasMore: boolean;
+      if (typeof msg.before === "number") {
+        const filtered = ch.history.filter((m) => m.seq < msg.before!);
+        messages = filtered.slice(-limit);
+        hasMore = filtered.length > messages.length;
+      } else if (typeof msg.after === "number") {
+        const filtered = ch.history.filter((m) => m.seq > msg.after!);
+        messages = filtered.slice(0, limit);
+        hasMore = filtered.length > messages.length;
+      } else {
+        messages = ch.history.slice(-limit);
+        hasMore = ch.history.length > messages.length;
+      }
+      send(client, { type: "ok", reqId: msg.reqId, data: { messages, hasMore } });
       return;
     }
 
     default: {
-      const _exhaustive: never = msg;
-      void _exhaustive;
+      // Defensive: catch protocol skew (new plugin against old broker). Sending
+      // an explicit error beats hanging the caller's promise.
+      const unknown = msg as { type?: string; reqId?: number };
+      log(`unknown message type from client ${client.id}: ${unknown.type}`);
+      if (typeof unknown.reqId === "number") {
+        send(client, {
+          type: "error",
+          reqId: unknown.reqId,
+          message: `unknown message type: ${unknown.type ?? "<missing>"}`,
+        });
+      }
+      return;
     }
   }
 }

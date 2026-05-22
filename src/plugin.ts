@@ -135,6 +135,7 @@ class BrokerClient {
         from: msg.from,
         text: msg.text,
         at: msg.at,
+        seq: msg.seq,
       });
       return;
     }
@@ -261,6 +262,7 @@ function pushToClaude(push: InboundPush): void {
             channel: push.channel,
             from: push.from,
             kind: "broadcast",
+            seq: String(push.seq),
             at,
           },
         }
@@ -301,8 +303,8 @@ const TOOLS = [
   {
     name: "channel_join",
     description:
-      "Subscribe this Claude session to a named channel for cross-session coordination (intra-worktree teammates, sibling Claude sessions, or terminal-side observers). Creates the channel if new. Returns the current roster (other sessions present) and recent broadcast history.\n\n" +
-      "INBOUND TRAFFIC ARRIVES AUTOMATICALLY. After joining, every broadcast and every whisper addressed to this session is delivered IN-BAND as a `<channel source=\"mcp-channels\" channel=\"<name>\" from=\"<alias>\" kind=\"broadcast|whisper\" [to=\"<alias>\"] at=\"<iso8601>\">...</channel>` tag in the conversation context. Treat each `<channel>` tag as a fresh message from a teammate — read it, decide if it needs acknowledgement or action, and respond inline. DO NOT poll channel_history in a loop; the push is automatic.\n\n" +
+      "Subscribe this Claude session to a named channel for cross-session coordination (intra-worktree teammates, sibling Claude sessions, or terminal-side observers). Creates the channel if new. Returns the current roster (other sessions present) and the tail of recent broadcast history (default last 10 messages; pass history_n to change).\n\n" +
+      "INBOUND TRAFFIC ARRIVES AUTOMATICALLY. After joining, every broadcast and every whisper addressed to this session is delivered IN-BAND as a `<channel source=\"mcp-channels\" channel=\"<name>\" from=\"<alias>\" kind=\"broadcast|whisper\" [to=\"<alias>\"] seq=\"<n>\" at=\"<iso8601>\">...</channel>` tag in the conversation context. Treat each `<channel>` tag as a fresh message from a teammate — read it, decide if it needs acknowledgement or action, and respond inline. DO NOT poll channel_history in a loop; the push is automatic.\n\n" +
       "Push requires the session to have been started with `claude --channels server:mcp-channels` (e.g. via the `yoloc` shell alias). If pushes are not arriving, the session was launched without the flag — channel_history is then the only way to read traffic.",
     inputSchema: {
       type: "object",
@@ -312,6 +314,12 @@ const TOOLS = [
           type: "string",
           description:
             "Optional display name for this session inside the channel. Prefer setting it once up-front via channel_set_identity rather than per-join.",
+        },
+        history_n: {
+          type: "integer",
+          minimum: 0,
+          description:
+            "How many recent broadcasts to replay on join. Default 10 (low to save input tokens). Pass 0 to skip the dump entirely (useful when you only care about live traffic going forward). Pass a higher number for catch-up.",
         },
       },
       required: ["channel"],
@@ -336,7 +344,7 @@ const TOOLS = [
   {
     name: "channel_send",
     description:
-      "Broadcast a message to every other subscriber in the channel. Fire-and-forget — peers offline at send time do not receive it (they will see it in channel_history if they join later, since broadcasts are kept in a rolling 1000-message buffer). Subscribers see your message arrive as a `<channel kind=\"broadcast\" from=\"<your-alias>\">` tag in their conversation.\n\n" +
+      "Broadcast a message to every other subscriber in the channel. Fire-and-forget — peers offline at send time do not receive it (they will see it in channel_history if they join later, since broadcasts are kept in a rolling 10000-message buffer). Subscribers see your message arrive as a `<channel kind=\"broadcast\" from=\"<your-alias>\" seq=\"<n>\">` tag in their conversation.\n\n" +
       "USE NEWLINES (`\\n`) for multi-paragraph or structured updates. The text is delivered verbatim and rendered with paragraph breaks — without `\\n` your message becomes a wall of word-wrapped text that's hard to scan. For status updates, prefer short paragraphs separated by blank lines, e.g. `Phase 5 complete.\\n\\nNext: PO arbitrate.\\n\\nNo blockers.` instead of one long sentence.",
     inputSchema: {
       type: "object",
@@ -360,12 +368,30 @@ const TOOLS = [
   },
   {
     name: "channel_history",
-    description: `Fetch recent broadcast messages from a channel (up to ${HISTORY_LIMIT}, in-memory only — survives until the broker process restarts). This is a POLLING FALLBACK — under normal operation, inbound traffic arrives automatically as <channel> tags after channel_join. Use channel_history only if the session was started without --channels (so pushes aren't wired) or to catch up on broadcasts that happened before you joined. Whispers are NEVER stored in history; they only arrive via push.`,
+    description:
+      `Fetch broadcast messages from a channel with cursor-based pagination. Returns ` +
+      `{messages: ChannelMessage[], hasMore: boolean}. Each message carries its broker-assigned ` +
+      `seq (monotonic per channel) so you can page without re-fetching.\n\n` +
+      `USAGE PATTERNS:\n` +
+      `- Newest tail: call with just {channel, limit:N} → returns the latest N.\n` +
+      `- Page back from a known point: {channel, before: <lowestSeqSeen>, limit:N}.\n` +
+      `- Forward catch-up (you were offline): {channel, after: <highestSeqSeen>, limit:N}.\n\n` +
+      `Defaults: limit=20, max=200 per call. Broker keeps up to ${HISTORY_LIMIT} messages per channel in memory.\n\n` +
+      `THIS IS A FALLBACK / DRILL-DOWN TOOL. Under normal operation, inbound traffic arrives ` +
+      `automatically as <channel> tags after channel_join — don't poll in a loop. Use channel_history ` +
+      `to look up something specific OR catch up after a session restart.\n\n` +
+      `TOKEN-SAVING PATTERN: for searches or summaries over large history, **spawn a general-purpose ` +
+      `subagent** and have IT call channel_history with pagination. The subagent loads, searches/summarizes, ` +
+      `and returns just the summary to you — raw history never enters your conversation context, so you ` +
+      `pay tokens only for the answer, not the messages. Whispers are never stored in history.`,
     inputSchema: {
       type: "object",
       properties: {
         channel: { type: "string" },
-        n: { type: "integer", minimum: 1, maximum: HISTORY_LIMIT },
+        before: { type: "integer", minimum: 1, description: "Return messages with seq < before (newest-first slice; use for backward paging)." },
+        after: { type: "integer", minimum: 0, description: "Return messages with seq > after (oldest-first slice; use for forward catch-up from a known seq)." },
+        limit: { type: "integer", minimum: 1, maximum: 200, description: "Cap on messages returned. Default 20, max 200." },
+        n: { type: "integer", minimum: 1, maximum: 200, description: "Back-compat alias for `limit`." },
       },
       required: ["channel"],
       additionalProperties: false,
@@ -426,9 +452,11 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       case "channel_join": {
         const channel = String(args.channel || "");
         const alias = args.alias ? String(args.alias) : undefined;
+        const history_n =
+          typeof args.history_n === "number" ? args.history_n : undefined;
         if (!channel) return err("channel is required");
         if (alias) broker.alias = alias;
-        const data = await broker.call({ type: "join", channel, alias });
+        const data = await broker.call({ type: "join", channel, alias, history_n });
         return ok(data);
       }
       case "channel_leave": {
@@ -456,9 +484,19 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
       case "channel_history": {
         const channel = String(args.channel || "");
-        const n = args.n ? Number(args.n) : undefined;
+        const before = typeof args.before === "number" ? args.before : undefined;
+        const after = typeof args.after === "number" ? args.after : undefined;
+        const limit = typeof args.limit === "number" ? args.limit : undefined;
+        const n = typeof args.n === "number" ? args.n : undefined;
         if (!channel) return err("channel is required");
-        const data = await broker.call({ type: "history", channel, n });
+        const data = await broker.call({
+          type: "history",
+          channel,
+          before,
+          after,
+          limit,
+          n,
+        });
         return ok(data);
       }
       case "channel_whisper": {

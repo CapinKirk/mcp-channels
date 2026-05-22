@@ -17,7 +17,7 @@ import {
   setColorEnabled,
   setIconsEnabled,
 } from "./colors.js";
-import type { ChannelMessage } from "./shared.js";
+import { HISTORY_LIMIT, type ChannelMessage } from "./shared.js";
 
 // ---------------------------------------------------------------------------
 // argv
@@ -85,11 +85,14 @@ async function main(): Promise<void> {
     worktree: process.cwd(),
   });
 
+  // Tail is human-facing — pull the full history unless --no-history was set.
+  // Broker default is small (token-saving for agents); tail explicitly opts
+  // in for the full dump.
   const joinResult = await client.call<{
     channel: string;
     roster: { alias: string }[];
     history: ChannelMessage[];
-  }>({ type: "join", channel });
+  }>({ type: "join", channel, history_n: printHistory ? HISTORY_LIMIT : 0 });
 
   const peers = joinResult.roster.map((r) => r.alias).filter((a) => a !== alias);
   process.stderr.write(

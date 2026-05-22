@@ -210,6 +210,81 @@ try {
     await assert(/self/.test(e.message), `expected self-whisper error, got: ${e.message}`);
   }
 
+  // ---------- seq numbers + paginated history (commit 1) ------------------
+  // Send a burst, capture sequence numbers, then paginate. Each send response
+  // carries its assigned seq; history endpoint slices on before/after/limit.
+  const seqs = [];
+  for (let i = 0; i < 8; i++) {
+    const r = await A.send({ type: "send", channel: "test", text: `pageable msg ${i}` });
+    seqs.push(r.seq);
+  }
+  await assert(
+    seqs.every((s, i) => i === 0 || s === seqs[i - 1] + 1),
+    `seq numbers should be monotonic +1, got ${JSON.stringify(seqs)}`,
+  );
+
+  // Tail page (no cursor): newest `limit` messages.
+  const tailPage = await A.send({ type: "history", channel: "test", limit: 3 });
+  await assert(Array.isArray(tailPage.messages), "history response should be { messages, hasMore }");
+  await assert(tailPage.messages.length === 3, `tail page should be 3, got ${tailPage.messages.length}`);
+  await assert(tailPage.hasMore === true, "hasMore should be true when older messages exist");
+  await assert(
+    tailPage.messages[tailPage.messages.length - 1].seq === seqs[seqs.length - 1],
+    "tail page should end with the most recent seq",
+  );
+
+  // Page back: messages with seq < the oldest seq in the previous page.
+  const lowest = tailPage.messages[0].seq;
+  const beforePage = await A.send({ type: "history", channel: "test", before: lowest, limit: 3 });
+  await assert(
+    beforePage.messages.length === 3 && beforePage.messages.every((m) => m.seq < lowest),
+    `before-page should all have seq < ${lowest}, got ${JSON.stringify(beforePage.messages.map((m) => m.seq))}`,
+  );
+
+  // Forward catch-up: messages with seq > some midpoint.
+  const midSeq = seqs[3];
+  const afterPage = await A.send({ type: "history", channel: "test", after: midSeq });
+  await assert(
+    afterPage.messages.every((m) => m.seq > midSeq),
+    `after-page should all have seq > ${midSeq}`,
+  );
+  await assert(
+    afterPage.messages[0].seq === midSeq + 1,
+    `after-page should start at seq=${midSeq + 1}, got ${afterPage.messages[0]?.seq}`,
+  );
+
+  // history_n=0 on join: no history dump.
+  const E = new Client("E");
+  await E.connect();
+  await E.send({ type: "register", sessionId: "sE", alias: "E", pid: 0, worktree: "/tmp/E" });
+  const joinE = await E.send({ type: "join", channel: "test", history_n: 0 });
+  await assert(
+    joinE.history.length === 0,
+    `history_n=0 should return zero messages, got ${joinE.history.length}`,
+  );
+
+  // Default history_n on a busy channel returns the small default (10 here).
+  const F = new Client("F");
+  await F.connect();
+  await F.send({ type: "register", sessionId: "sF", alias: "F", pid: 0, worktree: "/tmp/F" });
+  const joinF = await F.send({ type: "join", channel: "test" });
+  await assert(
+    joinF.history.length <= 10,
+    `default join should return <=10 messages, got ${joinF.history.length}`,
+  );
+  E.close(); F.close();
+
+  // Unknown message type: defensive error response (no hang).
+  try {
+    await A.send({ type: "totally_unknown_op_xyz", channel: "test" });
+    await assert(false, "unknown message type should error, not hang");
+  } catch (e) {
+    await assert(
+      /unknown message type/.test(e.message),
+      `expected unknown-type error, got: ${e.message}`,
+    );
+  }
+
   // ---------- Watcher (stealth) -------------------------------------------
   // Spawn a watcher client W; A broadcasts; W should receive it and W should
   // NOT appear in the roster.

@@ -39,6 +39,7 @@ import {
   setSymbolsWide,
   visibleLen,
 } from "./colors.js";
+import { HISTORY_LIMIT } from "./shared.js";
 import type {
   BrokerMsg,
   ChannelMessage,
@@ -706,12 +707,15 @@ async function main(): Promise<void> {
     worktree: process.cwd(),
   });
 
+  // Chat is a human-facing consumer — explicitly request the full history
+  // (broker default is now low, optimized for agents). printHistory=false
+  // (chat's --no-history flag) maps to history_n=0.
   const joinResult = await client.call<{
     channel: string;
     watch: boolean;
     roster: RosterEntry[];
     history: ChannelMessage[];
-  }>({ type: "join", channel, alias, watch });
+  }>({ type: "join", channel, alias, watch, history_n: printHistory ? HISTORY_LIMIT : 0 });
 
   roster = joinResult.roster;
   if (printHistory) {
