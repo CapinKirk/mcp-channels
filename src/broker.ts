@@ -41,6 +41,17 @@ function isAdmin(alias: string): boolean {
 // Aggressive token saving; agents call subchannel_history for more.
 const DEFAULT_SUBCHANNEL_REJOIN_HISTORY_N = 5;
 
+// Subchannel auto-archive trigger: when the parent channel's globalSeq has
+// advanced this far past a subchannel's lastActivitySeq (a "starvation" rule
+// over the parent's hierarchy-wide message volume), the broker auto-archives
+// it. This naturally skips overnight pauses (no messages anywhere → globalSeq
+// doesn't advance → no archives), and naturally archives subchannels whose
+// teams have finished while others continue. Tunable via env.
+const ARCHIVE_STARVATION_THRESHOLD = Math.max(
+  1,
+  parseInt(process.env.MCP_CHANNELS_ARCHIVE_THRESHOLD || "", 10) || 200,
+);
+
 // Max messages returned in a single channel_history request. Pagination is
 // the agent's tool for going further.
 const HISTORY_PAGE_MAX = 200;
@@ -66,6 +77,14 @@ interface Client {
 interface Channel {
   name: string;
   members: Set<string>;
+  // Archive lifecycle. When archived, every mutating op (send, whisper, join,
+  // subchannel_*) rejects with "channel archived". Reads (history, roster,
+  // list, directory) still work. Anyone can unarchive.
+  archived: boolean;
+  archivedAt?: number;
+  // Updated on every send / subchannel_send / membership change. Used by
+  // channel_directory ordering.
+  lastActivityAt: number;
   // Subset of `members` that opted into "observer" mode (`watch: true` on
   // join). Observers receive whispers between OTHER members in addition to
   // whispers addressed to themselves. They are otherwise indistinguishable
@@ -89,6 +108,10 @@ interface Channel {
 interface Subchannel {
   parent: string;
   name: string;
+  // Archive lifecycle. Same semantics as Channel.archived: writes rejected,
+  // reads still allowed.
+  archived: boolean;
+  archivedAt?: number;
   // Whoever created the subchannel. Admin checks compare client.alias against
   // this at call time, so creator-session restart under the same alias
   // transparently regains admin.
@@ -137,6 +160,8 @@ function getOrCreateChannel(name: string): Channel {
       globalSeq: 0,
       subchannels: new Map(),
       joinedAt: new Map(),
+      archived: false,
+      lastActivityAt: Date.now(),
     };
     channels.set(name, ch);
     log(`channel created: ${name}`);
@@ -150,14 +175,66 @@ function getOrCreateChannel(name: string): Channel {
 
 function scheduleChannelEvictionIfEmpty(name: string): void {
   const ch = channels.get(name);
-  if (!ch || ch.members.size > 0) return;
+  if (!ch || ch.members.size > 0 || ch.archived) return;
   if (ch.evictTimer) return;
+  // Soft-evict: after the TTL, mark archived instead of deleting. History is
+  // preserved for the lifetime of the broker process. Anyone can unarchive.
   ch.evictTimer = setTimeout(() => {
-    if (ch.members.size === 0) {
-      channels.delete(name);
-      log(`channel evicted: ${name}`);
+    if (ch.members.size === 0 && !ch.archived) {
+      archiveChannel(ch, "auto: empty");
     }
   }, EMPTY_CHANNEL_TTL_MS);
+}
+
+// Mark a channel archived. Cascades to all its subchannels — archived
+// subchannels reject writes too. Members are NOT auto-removed (their alias
+// state stays for potential unarchive); active clientIds also retained so
+// post-unarchive joins are coherent (but actually members.size is what TTL
+// checked — so by the time we get here it's already 0). Observers cleared.
+function archiveChannel(ch: Channel, reason: string): void {
+  if (ch.archived) return;
+  ch.archived = true;
+  ch.archivedAt = Date.now();
+  for (const sub of ch.subchannels.values()) {
+    if (!sub.archived) {
+      sub.archived = true;
+      sub.archivedAt = Date.now();
+    }
+  }
+  log(`channel archived: ${ch.name} (${reason})`);
+}
+
+function unarchiveChannel(ch: Channel): void {
+  if (!ch.archived) return;
+  ch.archived = false;
+  ch.archivedAt = undefined;
+  log(`channel unarchived: ${ch.name}`);
+}
+
+function archiveSubchannel(parent: Channel, sub: Subchannel, reason: string): void {
+  if (sub.archived) return;
+  sub.archived = true;
+  sub.archivedAt = Date.now();
+  log(`subchannel archived: ${parent.name}/${sub.name} (${reason})`);
+}
+
+function unarchiveSubchannel(parent: Channel, sub: Subchannel): void {
+  if (!sub.archived) return;
+  sub.archived = false;
+  sub.archivedAt = undefined;
+  log(`subchannel unarchived: ${parent.name}/${sub.name}`);
+}
+
+// Walk subchannels in this parent and auto-archive any whose lastActivitySeq
+// is too far behind the parent's globalSeq. Called after every parent send +
+// every subchannel send (both tick parent.globalSeq).
+function checkSubchannelStarvation(parent: Channel): void {
+  for (const sub of parent.subchannels.values()) {
+    if (sub.archived) continue;
+    if (parent.globalSeq - sub.lastActivitySeq > ARCHIVE_STARVATION_THRESHOLD) {
+      archiveSubchannel(parent, sub, `auto: starvation (gap=${parent.globalSeq - sub.lastActivitySeq} > ${ARCHIVE_STARVATION_THRESHOLD})`);
+    }
+  }
 }
 
 function send(client: Client, msg: BrokerMsg): void {
@@ -289,19 +366,22 @@ function subchannelListEntry(sub: Subchannel): SubchannelListEntry {
     members,
     messageCount: sub.messageCount,
     lastActivityAt: sub.lastActivityAt,
-    archived: false, // commit 3 will populate this; always false for now
+    archived: sub.archived,
   };
 }
 
 // Format a Subchannel for the channel_join response's `subchannels[]` array.
+// Archived subchannels return EMPTY history regardless of historyN — agents
+// must call subchannel_history (paginated) to drill into archived content,
+// saving input tokens on every parent-rejoin.
 function subchannelJoinInfo(sub: Subchannel, historyN: number): SubchannelJoinInfo {
   const cappedN = Math.max(0, Math.min(historyN, SUBCHANNEL_HISTORY_LIMIT));
   return {
     name: sub.name,
     creatorAlias: sub.creatorAlias,
     memberAliases: [...sub.memberAliases],
-    archived: false,
-    history: cappedN === 0 ? [] : sub.history.slice(-cappedN),
+    archived: sub.archived,
+    history: sub.archived || cappedN === 0 ? [] : sub.history.slice(-cappedN),
   };
 }
 
@@ -413,6 +493,13 @@ function handleMessage(client: Client, msg: ClientMsg): void {
     case "join": {
       if (!client.registered) {
         send(client, { type: "error", reqId: msg.reqId, message: "must register before join" });
+        return;
+      }
+      // Archived channels reject joins. Call channel_unarchive first (anyone
+      // can) to bring it back online.
+      const maybeArchived = channels.get(msg.channel);
+      if (maybeArchived?.archived) {
+        send(client, { type: "error", reqId: msg.reqId, message: `channel "${msg.channel}" is archived — call channel_unarchive first` });
         return;
       }
       // `watch: true` no longer means stealth — it means the joiner is a
@@ -568,6 +655,10 @@ function handleMessage(client: Client, msg: ClientMsg): void {
         });
         return;
       }
+      if (ch.archived) {
+        send(client, { type: "error", reqId: msg.reqId, message: `channel "${msg.channel}" is archived` });
+        return;
+      }
       ch.globalSeq++;
       const entry: ChannelMessage = {
         seq: ch.globalSeq,
@@ -576,6 +667,7 @@ function handleMessage(client: Client, msg: ClientMsg): void {
         at: Date.now(),
       };
       ch.history.push(entry);
+      ch.lastActivityAt = entry.at;
       if (ch.history.length > HISTORY_LIMIT) {
         ch.history.splice(0, ch.history.length - HISTORY_LIMIT);
       }
@@ -596,6 +688,8 @@ function handleMessage(client: Client, msg: ClientMsg): void {
         delivered++;
       }
       log(`send to ${msg.channel} seq=${entry.seq} from ${client.alias} → ${delivered} peer(s)`);
+      // Subchannel starvation check after every globalSeq tick.
+      checkSubchannelStarvation(ch);
       send(client, { type: "ok", reqId: msg.reqId, data: { delivered, seq: entry.seq } });
       return;
     }
@@ -608,6 +702,10 @@ function handleMessage(client: Client, msg: ClientMsg): void {
           reqId: msg.reqId,
           message: `not joined to channel: ${msg.channel}`,
         });
+        return;
+      }
+      if (ch.archived) {
+        send(client, { type: "error", reqId: msg.reqId, message: `channel "${msg.channel}" is archived` });
         return;
       }
       if (msg.to === client.alias) {
@@ -697,6 +795,10 @@ function handleMessage(client: Client, msg: ClientMsg): void {
         send(client, { type: "error", reqId: msg.reqId, message: `not joined to channel: ${msg.channel}` });
         return;
       }
+      if (ch.archived) {
+        send(client, { type: "error", reqId: msg.reqId, message: `channel "${msg.channel}" is archived` });
+        return;
+      }
       if (!msg.name || ch.subchannels.has(msg.name)) {
         send(client, {
           type: "error",
@@ -727,6 +829,7 @@ function handleMessage(client: Client, msg: ClientMsg): void {
       const sub: Subchannel = {
         parent: msg.channel,
         name: msg.name,
+        archived: false,
         creatorAlias: client.alias,
         memberAliases: initialMembers,
         activeMembers: new Set(),
@@ -759,9 +862,17 @@ function handleMessage(client: Client, msg: ClientMsg): void {
         send(client, { type: "error", reqId: msg.reqId, message: `not joined to channel: ${msg.channel}` });
         return;
       }
+      if (ch.archived) {
+        send(client, { type: "error", reqId: msg.reqId, message: `channel "${msg.channel}" is archived` });
+        return;
+      }
       const sub = ch.subchannels.get(msg.name);
       if (!sub) {
         send(client, { type: "error", reqId: msg.reqId, message: `unknown subchannel: ${msg.channel}/${msg.name}` });
+        return;
+      }
+      if (sub.archived) {
+        send(client, { type: "error", reqId: msg.reqId, message: `subchannel "${msg.channel}/${msg.name}" is archived` });
         return;
       }
       const adminBypass = isAdmin(client.alias);
@@ -806,9 +917,17 @@ function handleMessage(client: Client, msg: ClientMsg): void {
         send(client, { type: "error", reqId: msg.reqId, message: `not joined to channel: ${msg.channel}` });
         return;
       }
+      if (ch.archived) {
+        send(client, { type: "error", reqId: msg.reqId, message: `channel "${msg.channel}" is archived` });
+        return;
+      }
       const sub = ch.subchannels.get(msg.name);
       if (!sub) {
         send(client, { type: "error", reqId: msg.reqId, message: `unknown subchannel: ${msg.channel}/${msg.name}` });
+        return;
+      }
+      if (sub.archived) {
+        send(client, { type: "error", reqId: msg.reqId, message: `subchannel "${msg.channel}/${msg.name}" is archived` });
         return;
       }
       const adminBypass = isAdmin(client.alias);
@@ -875,9 +994,17 @@ function handleMessage(client: Client, msg: ClientMsg): void {
         send(client, { type: "error", reqId: msg.reqId, message: `not joined to channel: ${msg.channel}` });
         return;
       }
+      if (ch.archived) {
+        send(client, { type: "error", reqId: msg.reqId, message: `channel "${msg.channel}" is archived` });
+        return;
+      }
       const sub = ch.subchannels.get(msg.name);
       if (!sub) {
         send(client, { type: "error", reqId: msg.reqId, message: `unknown subchannel: ${msg.channel}/${msg.name}` });
+        return;
+      }
+      if (sub.archived) {
+        send(client, { type: "error", reqId: msg.reqId, message: `subchannel "${msg.channel}/${msg.name}" is archived` });
         return;
       }
       const adminBypass = isAdmin(client.alias);
@@ -899,9 +1026,17 @@ function handleMessage(client: Client, msg: ClientMsg): void {
         send(client, { type: "error", reqId: msg.reqId, message: `not joined to channel: ${msg.channel}` });
         return;
       }
+      if (ch.archived) {
+        send(client, { type: "error", reqId: msg.reqId, message: `channel "${msg.channel}" is archived` });
+        return;
+      }
       const sub = ch.subchannels.get(msg.name);
       if (!sub) {
         send(client, { type: "error", reqId: msg.reqId, message: `unknown subchannel: ${msg.channel}/${msg.name}` });
+        return;
+      }
+      if (sub.archived) {
+        send(client, { type: "error", reqId: msg.reqId, message: `subchannel "${msg.channel}/${msg.name}" is archived` });
         return;
       }
       if (!sub.activeMembers.has(client.id)) {
@@ -909,7 +1044,8 @@ function handleMessage(client: Client, msg: ClientMsg): void {
         return;
       }
       ch.globalSeq++;
-      const at = Date.now();
+      ch.lastActivityAt = Date.now();
+      const at = ch.lastActivityAt;
       const entry: ChannelMessage = { seq: ch.globalSeq, from: client.alias, text: msg.text, at };
       sub.history.push(entry);
       if (sub.history.length > SUBCHANNEL_HISTORY_LIMIT) {
@@ -946,6 +1082,9 @@ function handleMessage(client: Client, msg: ClientMsg): void {
       }
       const offline = audience.filter((a) => a !== client.alias && !aliasIsOnlineInChannel(ch.name, a));
       log(`subchannel_send ${msg.channel}/${msg.name} seq=${entry.seq} from ${client.alias} → ${delivered} active peer(s), ${offline.length} offline`);
+      // Starvation check fires here too: every subchannel send advances the
+      // parent's globalSeq, so other (idle) subchannels may auto-archive.
+      checkSubchannelStarvation(ch);
       send(client, {
         type: "ok",
         reqId: msg.reqId,
@@ -965,20 +1104,17 @@ function handleMessage(client: Client, msg: ClientMsg): void {
         send(client, { type: "error", reqId: msg.reqId, message: `subchannel_list({all:true}) requires admin (MCP_CHANNELS_ADMINS)` });
         return;
       }
-      const entries: SubchannelListEntry[] = [];
+      const active: SubchannelListEntry[] = [];
+      const archived: SubchannelListEntry[] = [];
       for (const sub of ch.subchannels.values()) {
-        if (wantAll || sub.memberAliases.has(client.alias)) {
-          entries.push(subchannelListEntry(sub));
-        }
+        if (!wantAll && !sub.memberAliases.has(client.alias)) continue;
+        const entry = subchannelListEntry(sub);
+        (entry.archived ? archived : active).push(entry);
       }
-      // Order by most recent activity first.
-      entries.sort((a, b) => b.lastActivityAt - a.lastActivityAt);
-      send(client, {
-        type: "ok",
-        reqId: msg.reqId,
-        // Commit 3 splits into active[]/archived[]; for commit 2 everything is active.
-        data: { active: entries, archived: [] },
-      });
+      // Most-recent-first for both lists.
+      active.sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+      archived.sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+      send(client, { type: "ok", reqId: msg.reqId, data: { active, archived } });
       return;
     }
 
@@ -1032,6 +1168,117 @@ function handleMessage(client: Client, msg: ClientMsg): void {
         hasMore = sub.history.length > messages.length;
       }
       send(client, { type: "ok", reqId: msg.reqId, data: { messages, hasMore } });
+      return;
+    }
+
+    case "channel_archive": {
+      const ch = channels.get(msg.channel);
+      if (!ch || !ch.members.has(client.id)) {
+        send(client, { type: "error", reqId: msg.reqId, message: `not joined to channel: ${msg.channel}` });
+        return;
+      }
+      if (ch.archived) {
+        send(client, { type: "error", reqId: msg.reqId, message: `channel "${msg.channel}" is already archived` });
+        return;
+      }
+      archiveChannel(ch, `manual by ${client.alias}`);
+      send(client, { type: "ok", reqId: msg.reqId, data: { archived: msg.channel } });
+      return;
+    }
+
+    case "channel_unarchive": {
+      const ch = channels.get(msg.channel);
+      if (!ch) {
+        send(client, { type: "error", reqId: msg.reqId, message: `unknown channel: ${msg.channel}` });
+        return;
+      }
+      if (!ch.archived) {
+        send(client, { type: "ok", reqId: msg.reqId, data: { channel: msg.channel, archived: false } });
+        return;
+      }
+      unarchiveChannel(ch);
+      log(`channel unarchived: ${msg.channel} by ${client.alias}`);
+      send(client, { type: "ok", reqId: msg.reqId, data: { channel: msg.channel, archived: false } });
+      return;
+    }
+
+    case "subchannel_archive": {
+      const ch = channels.get(msg.channel);
+      if (!ch || !ch.members.has(client.id)) {
+        send(client, { type: "error", reqId: msg.reqId, message: `not joined to channel: ${msg.channel}` });
+        return;
+      }
+      if (ch.archived) {
+        send(client, { type: "error", reqId: msg.reqId, message: `channel "${msg.channel}" is archived` });
+        return;
+      }
+      const sub = ch.subchannels.get(msg.name);
+      if (!sub) {
+        send(client, { type: "error", reqId: msg.reqId, message: `unknown subchannel: ${msg.channel}/${msg.name}` });
+        return;
+      }
+      if (sub.archived) {
+        send(client, { type: "error", reqId: msg.reqId, message: `subchannel already archived: ${msg.channel}/${msg.name}` });
+        return;
+      }
+      const adminBypass = isAdmin(client.alias);
+      if (client.alias !== sub.creatorAlias && !adminBypass) {
+        send(client, { type: "error", reqId: msg.reqId, message: `only the creator (or an admin) can archive ${msg.channel}/${msg.name}` });
+        return;
+      }
+      archiveSubchannel(ch, sub, `manual by ${client.alias}${adminBypass && client.alias !== sub.creatorAlias ? " (admin)" : ""}`);
+      send(client, { type: "ok", reqId: msg.reqId, data: { archived: msg.name } });
+      return;
+    }
+
+    case "subchannel_unarchive": {
+      const ch = channels.get(msg.channel);
+      if (!ch || !ch.members.has(client.id)) {
+        send(client, { type: "error", reqId: msg.reqId, message: `not joined to channel: ${msg.channel}` });
+        return;
+      }
+      if (ch.archived) {
+        send(client, { type: "error", reqId: msg.reqId, message: `channel "${msg.channel}" is archived` });
+        return;
+      }
+      const sub = ch.subchannels.get(msg.name);
+      if (!sub) {
+        send(client, { type: "error", reqId: msg.reqId, message: `unknown subchannel: ${msg.channel}/${msg.name}` });
+        return;
+      }
+      const adminBypass = isAdmin(client.alias);
+      if (client.alias !== sub.creatorAlias && !adminBypass) {
+        send(client, { type: "error", reqId: msg.reqId, message: `only the creator (or an admin) can unarchive ${msg.channel}/${msg.name}` });
+        return;
+      }
+      unarchiveSubchannel(ch, sub);
+      // Reset starvation reference so the channel doesn't immediately re-archive.
+      sub.lastActivitySeq = ch.globalSeq;
+      send(client, { type: "ok", reqId: msg.reqId, data: { subchannel: msg.name, archived: false } });
+      return;
+    }
+
+    case "channel_directory": {
+      const includeArchived = msg.include_archived === true;
+      const entries: Array<{
+        name: string;
+        archived: boolean;
+        memberCount: number;
+        subchannelCount: number;
+        lastActivityAt: number;
+      }> = [];
+      for (const ch of channels.values()) {
+        if (!includeArchived && ch.archived) continue;
+        entries.push({
+          name: ch.name,
+          archived: ch.archived,
+          memberCount: ch.members.size,
+          subchannelCount: ch.subchannels.size,
+          lastActivityAt: ch.lastActivityAt,
+        });
+      }
+      entries.sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+      send(client, { type: "ok", reqId: msg.reqId, data: { channels: entries } });
       return;
     }
 

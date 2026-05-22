@@ -582,6 +582,62 @@ const TOOLS = [
     },
   },
   {
+    name: "channel_archive",
+    description:
+      "Archive a parent channel — freezes it in place. Writes (send, whisper, join, subchannel-anything) reject with 'channel archived'; history/roster/list/directory still work. Any current member can archive. Useful when a long-running channel's purpose is done. Unarchive with channel_unarchive (anyone can).",
+    inputSchema: {
+      type: "object",
+      properties: { channel: { type: "string" } },
+      required: ["channel"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "channel_unarchive",
+    description:
+      "Unarchive a channel — makes it writable again. Anyone can call this (no creator concept for channels). Subchannels under it stay archived; unarchive each via channel_subchannel_unarchive.",
+    inputSchema: {
+      type: "object",
+      properties: { channel: { type: "string" } },
+      required: ["channel"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "channel_subchannel_archive",
+    description:
+      "Archive a subchannel — freezes it. Writes rejected; history/roster still readable. Creator-only (or admin via MCP_CHANNELS_ADMINS). Note: subchannels also auto-archive when starved (no messages while ARCHIVE_STARVATION_THRESHOLD parent-channel messages elapse), so manual archive is for explicit cleanup.",
+    inputSchema: {
+      type: "object",
+      properties: { channel: { type: "string" }, name: { type: "string" } },
+      required: ["channel", "name"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "channel_subchannel_unarchive",
+    description:
+      "Unarchive a subchannel — restores it to active. Creator-only (or admin). On unarchive, the starvation reference is reset so the subchannel won't immediately re-archive. Former members do NOT auto-reactivate; they must explicitly rejoin (or be re-invited).",
+    inputSchema: {
+      type: "object",
+      properties: { channel: { type: "string" }, name: { type: "string" } },
+      required: ["channel", "name"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "channel_directory",
+    description:
+      "List every channel known to the broker — names + status + member-count + last-activity timestamp. Discovery tool for channels you're NOT in (channel_list only shows channels you've joined). Ordered by most recent activity first. Pass include_archived: true to see archived channels too (omitted by default to keep the directory scannable).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        include_archived: { type: "boolean", description: "Default false. Pass true to include archived channels in the result." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: "channel_set_identity",
     description:
       "Set this session's display name (alias) for all channels. Call this ONCE near session start, before joining any channels, with a name that identifies what this session represents — typically the feature slug being worked on (e.g. 'w0-gl-foundation', 'spartan-revamp'). Peers in any joined channel will see this name as the `from` attribute on your broadcasts and whispers.\n\n" +
@@ -740,6 +796,37 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const name = String(args.name || "");
         if (!channel || !name) return err("channel and name are required");
         const data = await broker.call({ type: "subchannel_roster", channel, name });
+        return ok(data);
+      }
+      case "channel_archive": {
+        const channel = String(args.channel || "");
+        if (!channel) return err("channel is required");
+        const data = await broker.call({ type: "channel_archive", channel });
+        return ok(data);
+      }
+      case "channel_unarchive": {
+        const channel = String(args.channel || "");
+        if (!channel) return err("channel is required");
+        const data = await broker.call({ type: "channel_unarchive", channel });
+        return ok(data);
+      }
+      case "channel_subchannel_archive": {
+        const channel = String(args.channel || "");
+        const name = String(args.name || "");
+        if (!channel || !name) return err("channel and name are required");
+        const data = await broker.call({ type: "subchannel_archive", channel, name });
+        return ok(data);
+      }
+      case "channel_subchannel_unarchive": {
+        const channel = String(args.channel || "");
+        const name = String(args.name || "");
+        if (!channel || !name) return err("channel and name are required");
+        const data = await broker.call({ type: "subchannel_unarchive", channel, name });
+        return ok(data);
+      }
+      case "channel_directory": {
+        const include_archived = args.include_archived === true ? true : undefined;
+        const data = await broker.call({ type: "channel_directory", include_archived });
         return ok(data);
       }
       case "channel_subchannel_history": {

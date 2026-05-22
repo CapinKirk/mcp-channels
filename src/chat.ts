@@ -178,6 +178,11 @@ let scrollFromBottom = 0;
 let statusFlash: string | null = null;
 let statusFlashTimer: NodeJS.Timeout | null = null;
 let showRoster = false; // toggled with ctrl-r: expand the full member list
+// Sticky [ARCHIVED] indicator. The chat can't join an archived channel (the
+// broker rejects), so this only flips true if archive happens mid-session and
+// we detect it via a send-failure error. Reverts to false on a successful
+// send (someone unarchived).
+let parentArchived = false;
 
 // A roster entry is a terminal client (chat / tail viewer), not a Claude
 // agent, if its sessionId carries the client prefix. Used to keep human
@@ -585,7 +590,8 @@ function paint(): void {
     const onlineStr = `${n} online`;
     const toggleHint = showRoster ? "ctrl-r hide" : "ctrl-r names";
     const hint = ANSI.dim(`${toggleHint} · shift+tab cycle · shift+enter newline · ctrl-c exit`);
-    const status = `${channelTag}  ·  ${onlineStr}  ·  ${hint}`;
+    const archMark = parentArchived ? `${ANSI.yellow("[ARCHIVED]")}  ·  ` : "";
+    const status = `${archMark}${channelTag}  ·  ${onlineStr}  ·  ${hint}`;
     out(clipVisible(status, w));
   }
 
@@ -893,9 +899,16 @@ async function main(): Promise<void> {
         frames.push(f);
         appendFrame(f);
       }
+      // Successful send → channel is live; clear any sticky archived marker.
+      if (parentArchived) {
+        parentArchived = false;
+      }
       paint();
     } catch (err) {
-      flashStatus(`send failed: ${(err as Error).message}`);
+      const msg = (err as Error).message;
+      // Sticky [ARCHIVED] indicator — channel was archived mid-session.
+      if (/channel.*archived/i.test(msg)) parentArchived = true;
+      flashStatus(`send failed: ${msg}`);
     }
   }
 

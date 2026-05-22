@@ -21,11 +21,17 @@ function clean() {
 clean();
 mkdirSync(TEST_DIR, { recursive: true });
 
-// Spawn with MCP_CHANNELS_ADMINS so the admin-role assertions work; non-admin
-// clients are unaffected by the env being set.
+// Spawn with MCP_CHANNELS_ADMINS so the admin-role assertions work, and with
+// MCP_CHANNELS_ARCHIVE_THRESHOLD=5 so the starvation auto-archive assertion
+// trips inside a small message budget instead of the production default 200.
 const broker = spawn("node", ["dist/broker.js"], {
   stdio: "inherit",
-  env: { ...process.env, MCP_CHANNELS_DIR: TEST_DIR, MCP_CHANNELS_ADMINS: "boss" },
+  env: {
+    ...process.env,
+    MCP_CHANNELS_DIR: TEST_DIR,
+    MCP_CHANNELS_ADMINS: "boss",
+    MCP_CHANNELS_ARCHIVE_THRESHOLD: "5",
+  },
 });
 
 async function waitForSocket() {
@@ -564,6 +570,109 @@ try {
     afterObs - beforeObs === 1,
     `parent observer should receive subchannel send; got delta=${afterObs - beforeObs}`,
   );
+
+  // ---------- Archive lifecycle (commit 3) -------------------------------
+
+  // Set up a fresh parent "arch" with two subchannels and two members.
+  const M1 = new Client("M1");
+  const M2 = new Client("M2");
+  await M1.connect();
+  await M2.connect();
+  await M1.send({ type: "register", sessionId: "sM1", alias: "m1", pid: 0, worktree: "/tmp/m1" });
+  await M2.send({ type: "register", sessionId: "sM2", alias: "m2", pid: 0, worktree: "/tmp/m2" });
+  await M1.send({ type: "join", channel: "arch" });
+  await M2.send({ type: "join", channel: "arch" });
+  await M1.send({ type: "subchannel_create", channel: "arch", name: "stable", members: ["m2"] });
+  await M1.send({ type: "subchannel_create", channel: "arch", name: "busy", members: ["m2"] });
+
+  // Starvation: send >5 messages in `busy` while `stable` stays idle. Because
+  // ARCHIVE_STARVATION_THRESHOLD=5, stable should auto-archive.
+  for (let i = 0; i < 7; i++) {
+    await M1.send({ type: "subchannel_send", channel: "arch", name: "busy", text: `tick ${i}` });
+  }
+  const listAfterBurst = await M1.send({ type: "subchannel_list", channel: "arch" });
+  const stableEntry = listAfterBurst.archived.find((s) => s.name === "stable");
+  await assert(
+    stableEntry,
+    `stable should have auto-archived after starvation; active=${JSON.stringify(listAfterBurst.active.map((s) => s.name))} archived=${JSON.stringify(listAfterBurst.archived.map((s) => s.name))}`,
+  );
+  await assert(
+    listAfterBurst.active.some((s) => s.name === "busy"),
+    `busy should still be active`,
+  );
+
+  // Sends on archived subchannel rejected.
+  try {
+    await M1.send({ type: "subchannel_send", channel: "arch", name: "stable", text: "should fail" });
+    await assert(false, "send to archived subchannel should error");
+  } catch (e) {
+    await assert(/archived/.test(e.message), `expected archived error, got: ${e.message}`);
+  }
+
+  // History still readable.
+  const stableHist = await M1.send({ type: "subchannel_history", channel: "arch", name: "stable" });
+  await assert(Array.isArray(stableHist.messages), `archived subchannel history should still work`);
+
+  // Unarchive resets starvation reference (no immediate re-archive).
+  await M1.send({ type: "subchannel_unarchive", channel: "arch", name: "stable" });
+  await M1.send({ type: "subchannel_send", channel: "arch", name: "stable", text: "back online" });
+  const listAfterUnarchive = await M1.send({ type: "subchannel_list", channel: "arch" });
+  await assert(
+    listAfterUnarchive.active.some((s) => s.name === "stable"),
+    `unarchive should move stable back to active; active=${JSON.stringify(listAfterUnarchive.active.map((s) => s.name))}`,
+  );
+
+  // No-activity guard: with no messages anywhere, no auto-archive triggers.
+  // We just verify: archive the channel manually, confirm rejected ops.
+  await M1.send({ type: "channel_archive", channel: "arch" });
+  try {
+    await M1.send({ type: "send", channel: "arch", text: "post-archive" });
+    await assert(false, "send to archived channel should error");
+  } catch (e) {
+    await assert(/archived/.test(e.message), `expected archived error, got: ${e.message}`);
+  }
+
+  // History on archived channel still works.
+  const archHist = await M1.send({ type: "history", channel: "arch" });
+  await assert(Array.isArray(archHist.messages), `archived channel history should still work`);
+
+  // Join on archived rejected.
+  const M3 = new Client("M3");
+  await M3.connect();
+  await M3.send({ type: "register", sessionId: "sM3", alias: "m3", pid: 0, worktree: "/tmp/m3" });
+  try {
+    await M3.send({ type: "join", channel: "arch" });
+    await assert(false, "join on archived channel should error");
+  } catch (e) {
+    await assert(/archived/.test(e.message), `expected archived-join error, got: ${e.message}`);
+  }
+  M3.close();
+
+  // Unarchive: anyone can. Verify M3 can join after.
+  await M1.send({ type: "channel_unarchive", channel: "arch" });
+  const M4 = new Client("M4");
+  await M4.connect();
+  await M4.send({ type: "register", sessionId: "sM4", alias: "m4", pid: 0, worktree: "/tmp/m4" });
+  const joinM4 = await M4.send({ type: "join", channel: "arch" });
+  await assert(joinM4.channel === "arch", `should join after unarchive`);
+  M4.close();
+
+  // channel_directory excludes archived by default.
+  await M1.send({ type: "channel_archive", channel: "arch" });
+  const dirDefault = await M1.send({ type: "channel_directory" });
+  await assert(
+    !dirDefault.channels.some((c) => c.name === "arch"),
+    `archived 'arch' should NOT appear in default directory`,
+  );
+  // With include_archived: true, archived ones come back.
+  const dirAll = await M1.send({ type: "channel_directory", include_archived: true });
+  const archEntry = dirAll.channels.find((c) => c.name === "arch");
+  await assert(
+    archEntry?.archived === true,
+    `arch should appear in include_archived directory with archived:true`,
+  );
+
+  M1.close(); M2.close();
 
   // Cleanup commit-2 clients.
   observer.close();

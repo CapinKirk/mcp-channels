@@ -184,6 +184,40 @@ export interface ClientSubchannelHistory {
   limit?: number;
 }
 
+// --- Archive ops -----------------------------------------------------------
+
+export interface ClientChannelArchive {
+  type: "channel_archive";
+  reqId: number;
+  channel: string;
+}
+
+export interface ClientChannelUnarchive {
+  type: "channel_unarchive";
+  reqId: number;
+  channel: string;
+}
+
+export interface ClientSubchannelArchive {
+  type: "subchannel_archive";
+  reqId: number;
+  channel: string;
+  name: string;
+}
+
+export interface ClientSubchannelUnarchive {
+  type: "subchannel_unarchive";
+  reqId: number;
+  channel: string;
+  name: string;
+}
+
+export interface ClientChannelDirectory {
+  type: "channel_directory";
+  reqId: number;
+  include_archived?: boolean;
+}
+
 export type ClientMsg =
   | ClientRegister
   | ClientJoin
@@ -202,7 +236,12 @@ export type ClientMsg =
   | ClientSubchannelSend
   | ClientSubchannelList
   | ClientSubchannelRoster
-  | ClientSubchannelHistory;
+  | ClientSubchannelHistory
+  | ClientChannelArchive
+  | ClientChannelUnarchive
+  | ClientSubchannelArchive
+  | ClientSubchannelUnarchive
+  | ClientChannelDirectory;
 
 // Distributive Omit so each variant of ClientMsg keeps its own discriminator
 // (`type`) and payload fields after stripping `reqId`.
