@@ -47,7 +47,7 @@ Set via `MCP_CHANNELS_ADMINS=alias1,alias2,...` at broker startup.
 - Admin must still be a parent-channel member to wield powers in that channel.
 - Broker log appends `(admin)` to lines where bypass was used.
 
-**Today**: the broker is running with `MCP_CHANNELS_ADMINS=BOSS`. Both Elite-gl and Elite-day `.mcp.json` files have `MCP_CHANNELS_ALIAS=BOSS` set, so any session launched via `yoloc` from either worktree starts as BOSS. (Only one BOSS session at a time per channel — alias collision rules apply.)
+**Today**: the broker is running with `MCP_CHANNELS_ADMINS=BOSS`. To claim admin powers in a session, call `channel_set_identity("BOSS")` in that session (or set `MCP_CHANNELS_ALIAS=BOSS` in its env at launch). Worktree `.mcp.json` defaults are unchanged — sessions register with their natural aliases (`elite-gl`, `elite-day`, etc.) and you promote whichever one you want to be the admin by renaming it to BOSS at runtime. Only one BOSS at a time per channel (alias-collision rule).
 
 ### Paginated history + token saving
 
@@ -89,15 +89,21 @@ When the team finishes, archive the subchannel.
 
 ### As BOSS (admin)
 
-From any `yoloc` session, you start as BOSS. Use the admin power to audit:
+To claim admin in a session, the agent renames itself:
 
 ```
+channel_set_identity("BOSS")
+  → that session is now admin, gets youAreAdmin: true on next join,
+    and bypasses creator-checks on subchannel ops
+
 channel_subchannel_list({channel: "gl-module", all: true})
-  → see every subchannel under #gl-module, not just the ones you're in
+  → admin-only: see every subchannel under #gl-module
 
 channel_subchannel_invite({channel: "gl-module", name: "schema-team", alias: "perf-expert"})
   → add a peer to a subchannel you didn't create — bypass via admin
 ```
+
+Only one BOSS at a time per channel — alias-collision rule.
 
 ## Operational notes
 
