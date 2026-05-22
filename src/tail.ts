@@ -63,6 +63,15 @@ function printWhisper(ts: number, from: string, to: string, text: string): void 
   );
 }
 
+function printSubchannel(ts: number, parent: string, subname: string, from: string, text: string, audience: string[]): void {
+  const aud = audience.length
+    ? ANSI.dim(`  (audience: ${audience.map((a) => "@" + a).join(", ")})`)
+    : "";
+  process.stdout.write(
+    `${ANSI.dim(fmtTime(ts))}  ${icon("broadcast")} ${paintAlias(from)} → #${parent}/${subname}  ${text}${aud}\n`,
+  );
+}
+
 async function main(): Promise<void> {
   const sock = await ensureConnected();
   const client = makeClient(sock);
@@ -70,6 +79,10 @@ async function main(): Promise<void> {
   client.onPush((msg) => {
     if (msg.type === "event") printLine(msg.at, msg.from, msg.text);
     else if (msg.type === "whisper") printWhisper(msg.at, msg.from, msg.to, msg.text);
+    else if (msg.type === "subchannel_event") {
+      printSubchannel(msg.at, msg.channel, msg.subchannel, msg.from, msg.text, msg.audience);
+    }
+    // subchannel_membership: read-only feed has no live roster to update; ignore.
   });
 
   sock.on("close", () => {

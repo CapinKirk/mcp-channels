@@ -21,9 +21,11 @@ function clean() {
 clean();
 mkdirSync(TEST_DIR, { recursive: true });
 
+// Spawn with MCP_CHANNELS_ADMINS so the admin-role assertions work; non-admin
+// clients are unaffected by the env being set.
 const broker = spawn("node", ["dist/broker.js"], {
   stdio: "inherit",
-  env: { ...process.env, MCP_CHANNELS_DIR: TEST_DIR },
+  env: { ...process.env, MCP_CHANNELS_DIR: TEST_DIR, MCP_CHANNELS_ADMINS: "boss" },
 });
 
 async function waitForSocket() {
@@ -40,6 +42,7 @@ class Client {
     this.label = label;
     this.events = [];
     this.rosterUpdates = [];
+    this.subchannelMemberships = [];
     this.pending = new Map();
     this.nextId = 1;
   }
@@ -57,12 +60,15 @@ class Client {
           this.buf = this.buf.slice(i + 1);
           if (!line) continue;
           const msg = JSON.parse(line);
-          if (msg.type === "event" || msg.type === "whisper") {
+          if (msg.type === "event" || msg.type === "whisper" || msg.type === "subchannel_event") {
             this.events.push(msg);
             console.log(`[${this.label}] ${msg.type}:`, JSON.stringify(msg));
           } else if (msg.type === "roster_update") {
             this.rosterUpdates.push(msg);
             console.log(`[${this.label}] roster_update:`, JSON.stringify(msg));
+          } else if (msg.type === "subchannel_membership") {
+            this.subchannelMemberships.push(msg);
+            console.log(`[${this.label}] subchannel_membership:`, JSON.stringify(msg));
           } else {
             const p = this.pending.get(msg.reqId);
             if (p) {
@@ -374,6 +380,198 @@ try {
   }
   await assert(reclaimed, "returning client should reclaim 'ghost' alias immediately after disconnect");
   X2.close();
+
+  // ---------- Subchannels (commit 2) -------------------------------------
+  // Use a fresh parent channel "subs" with three members + an admin so the
+  // assertions are self-contained.
+  const lead = new Client("lead");
+  const fe = new Client("fe");
+  const be = new Client("be");
+  const sec = new Client("sec");
+  await lead.connect();
+  await fe.connect();
+  await be.connect();
+  await sec.connect();
+  await lead.send({ type: "register", sessionId: "sLead", alias: "lead", pid: 0, worktree: "/tmp/lead" });
+  await fe.send({ type: "register", sessionId: "sFe", alias: "fe", pid: 0, worktree: "/tmp/fe" });
+  await be.send({ type: "register", sessionId: "sBe", alias: "be", pid: 0, worktree: "/tmp/be" });
+  await sec.send({ type: "register", sessionId: "sSec", alias: "sec", pid: 0, worktree: "/tmp/sec" });
+  await lead.send({ type: "join", channel: "subs" });
+  await fe.send({ type: "join", channel: "subs" });
+  await be.send({ type: "join", channel: "subs" });
+  await sec.send({ type: "join", channel: "subs" });
+
+  // create with initial members; non-parent-member rejection.
+  try {
+    await lead.send({ type: "subchannel_create", channel: "subs", name: "team", members: ["fe", "be", "stranger"] });
+    await assert(false, "subchannel_create should reject non-parent-members");
+  } catch (e) {
+    await assert(/not a member of parent channel/.test(e.message), `expected parent-member rejection, got: ${e.message}`);
+  }
+  const created = await lead.send({ type: "subchannel_create", channel: "subs", name: "team", members: ["fe", "be"] });
+  await assert(created.name === "team" && created.creatorAlias === "lead", "create should return subchannel info");
+  await assert(created.members.length === 3, `team should have 3 members, got ${created.members.length}`);
+
+  // Happy-path send → audience snapshot, fe + be receive, sec does NOT.
+  const subSend = await lead.send({ type: "subchannel_send", channel: "subs", name: "team", text: "DB signoff done" });
+  await assert(subSend.delivered === 2 && Array.isArray(subSend.audience) && subSend.audience.length === 3,
+    `send should deliver to 2 active peers with 3-alias audience, got ${JSON.stringify(subSend)}`);
+  await new Promise((r) => setTimeout(r, 100));
+  const feSubEvents = fe.events.filter((e) => e.type === "subchannel_event");
+  const beSubEvents = be.events.filter((e) => e.type === "subchannel_event");
+  const secSubEvents = sec.events.filter((e) => e.type === "subchannel_event");
+  await assert(feSubEvents.length === 1, `fe should have 1 subchannel event, got ${feSubEvents.length}`);
+  await assert(beSubEvents.length === 1, `be should have 1 subchannel event, got ${beSubEvents.length}`);
+  await assert(secSubEvents.length === 0, `sec (not in subchannel) should have 0, got ${secSubEvents.length}`);
+  await assert(
+    JSON.stringify(feSubEvents[0].audience.sort()) === JSON.stringify(["be", "fe", "lead"]),
+    `audience snapshot wrong: ${JSON.stringify(feSubEvents[0].audience)}`,
+  );
+
+  // Non-creator invite/kick rejected.
+  try {
+    await fe.send({ type: "subchannel_invite", channel: "subs", name: "team", alias: "sec" });
+    await assert(false, "non-creator invite should be rejected");
+  } catch (e) {
+    await assert(/only the creator/.test(e.message), `expected creator-only error, got: ${e.message}`);
+  }
+
+  // Creator invites sec; sec receives subsequent sends.
+  await lead.send({ type: "subchannel_invite", channel: "subs", name: "team", alias: "sec" });
+  await lead.send({ type: "subchannel_send", channel: "subs", name: "team", text: "sec joining now" });
+  await new Promise((r) => setTimeout(r, 100));
+  await assert(
+    sec.events.filter((e) => e.type === "subchannel_event").length === 1,
+    `sec should have received 1 send after invite, got ${sec.events.filter((e) => e.type === "subchannel_event").length}`,
+  );
+
+  // ---------- Creator-by-alias survives session restart ------------------
+  lead.close();
+  await new Promise((r) => setTimeout(r, 100));
+  const leadAgain = new Client("leadAgain");
+  await leadAgain.connect();
+  await leadAgain.send({ type: "register", sessionId: "sLead2", alias: "lead", pid: 0, worktree: "/tmp/lead" });
+  const leadRejoin = await leadAgain.send({ type: "join", channel: "subs" });
+  await assert(
+    Array.isArray(leadRejoin.subchannels) && leadRejoin.subchannels.some((s) => s.name === "team"),
+    `lead should auto-reattach to 'team' on rejoin; got subchannels=${JSON.stringify(leadRejoin.subchannels?.map((s) => s.name))}`,
+  );
+  // lead (restored) should still be able to invite — creator-by-alias.
+  const sec2InviteAgain = await leadAgain.send({ type: "subchannel_invite", channel: "subs", name: "team", alias: "sec" });
+  await assert(sec2InviteAgain.creatorAlias === "lead", "creator persists across session restart");
+
+  // ---------- Member-by-alias auto-rejoin --------------------------------
+  // fe disconnects + reconnects under same alias → re-activated in team, sees next send.
+  fe.close();
+  await new Promise((r) => setTimeout(r, 100));
+  const feAgain = new Client("feAgain");
+  await feAgain.connect();
+  await feAgain.send({ type: "register", sessionId: "sFe2", alias: "fe", pid: 0, worktree: "/tmp/fe" });
+  const feRejoin = await feAgain.send({ type: "join", channel: "subs" });
+  await assert(
+    feRejoin.subchannels?.some((s) => s.name === "team"),
+    `fe should auto-reattach to 'team' on rejoin`,
+  );
+  await leadAgain.send({ type: "subchannel_send", channel: "subs", name: "team", text: "post-fe-rejoin" });
+  await new Promise((r) => setTimeout(r, 100));
+  const feAgainEvents = feAgain.events.filter((e) => e.type === "subchannel_event");
+  await assert(
+    feAgainEvents.length === 1 && feAgainEvents[0].text === "post-fe-rejoin",
+    `feAgain should receive subsequent send, got ${JSON.stringify(feAgainEvents)}`,
+  );
+
+  // ---------- set_identity propagates to subchannel memberAliases --------
+  // sec renames to "security-lead" — should remain in team.
+  await sec.send({ type: "set_identity", alias: "security-lead" });
+  const teamRoster = await leadAgain.send({ type: "subchannel_roster", channel: "subs", name: "team" });
+  const renamedFound = teamRoster.members.some((m) => m.alias === "security-lead");
+  const oldFound = teamRoster.members.some((m) => m.alias === "sec");
+  await assert(renamedFound && !oldFound, `team should reflect rename: ${JSON.stringify(teamRoster.members.map((m) => m.alias))}`);
+
+  // ---------- Kick + cannot-kick-creator --------------------------------
+  try {
+    await leadAgain.send({ type: "subchannel_kick", channel: "subs", name: "team", alias: "lead" });
+    await assert(false, "kicking the creator should be rejected");
+  } catch (e) {
+    await assert(/cannot kick the creator/.test(e.message), `expected creator-kick rejection, got: ${e.message}`);
+  }
+  await leadAgain.send({ type: "subchannel_kick", channel: "subs", name: "team", alias: "be" });
+  await leadAgain.send({ type: "subchannel_send", channel: "subs", name: "team", text: "after be kicked" });
+  await new Promise((r) => setTimeout(r, 100));
+  // be should NOT receive the post-kick send.
+  const beAllSub = be.events.filter((e) => e.type === "subchannel_event");
+  await assert(
+    beAllSub.every((e) => e.text !== "after be kicked"),
+    `kicked member should not receive subsequent sends; got ${JSON.stringify(beAllSub.map((e) => e.text))}`,
+  );
+
+  // ---------- Creator-explicit-leave dissolves --------------------------
+  await leadAgain.send({ type: "subchannel_leave", channel: "subs", name: "team" });
+  try {
+    await leadAgain.send({ type: "subchannel_roster", channel: "subs", name: "team" });
+    await assert(false, "dissolved subchannel should be gone");
+  } catch (e) {
+    await assert(/unknown subchannel/.test(e.message), `expected unknown-subchannel after dissolve, got: ${e.message}`);
+  }
+
+  // ---------- Admin role -------------------------------------------------
+  // Admin alias is "boss" (set via MCP_CHANNELS_ADMINS at broker spawn).
+  const boss = new Client("boss");
+  await boss.connect();
+  await boss.send({ type: "register", sessionId: "sBoss", alias: "boss", pid: 0, worktree: "/tmp/boss" });
+  const bossJoin = await boss.send({ type: "join", channel: "subs" });
+  await assert(bossJoin.youAreAdmin === true, `boss should see youAreAdmin=true on join`);
+  // RosterEntry.admin reflects admin status.
+  const subsRoster = await leadAgain.send({ type: "roster", channel: "subs" });
+  const bossRow = subsRoster.roster.find((r) => r.alias === "boss");
+  await assert(bossRow?.admin === true, `boss alias should have admin:true on roster, got ${JSON.stringify(bossRow)}`);
+  // Re-create team with lead as creator, fe + be as members (NOT boss).
+  await leadAgain.send({ type: "subchannel_create", channel: "subs", name: "team2", members: ["fe", "be"] });
+  // Boss is not a member; can boss invite without being one? No — admin must
+  // be a parent-channel member (which they are), and they need to be... wait
+  // actually admin can invite even without being in the subchannel. Let me
+  // verify against the spec. Plan says: bypass on creator-check. Sender must
+  // still be parent-channel member. Admin is in parent, so OK.
+  const bossInvite = await boss.send({ type: "subchannel_invite", channel: "subs", name: "team2", alias: "security-lead" });
+  await assert(bossInvite.members.some((m) => m.alias === "security-lead"), `admin invite should succeed; got ${JSON.stringify(bossInvite.members.map((m) => m.alias))}`);
+  // Non-admin all:true rejected.
+  try {
+    await leadAgain.send({ type: "subchannel_list", channel: "subs", all: true });
+    await assert(false, "non-admin all:true should be rejected");
+  } catch (e) {
+    await assert(/admin/.test(e.message), `expected admin-required error, got: ${e.message}`);
+  }
+  // Admin all:true returns all subchannels under the parent (including ones
+  // boss is not a member of).
+  const adminList = await boss.send({ type: "subchannel_list", channel: "subs", all: true });
+  await assert(
+    adminList.active.some((s) => s.name === "team2"),
+    `admin list should include all subchannels; got ${JSON.stringify(adminList.active.map((s) => s.name))}`,
+  );
+
+  // ---------- Parent observer receives subchannel sends ------------------
+  // Spawn a separate observer (watch:true) in parent; it should receive
+  // subchannel sends even though it's not a member of the subchannel.
+  const observer = new Client("observer");
+  await observer.connect();
+  await observer.send({ type: "register", sessionId: "sObs", alias: "observer", pid: 0, worktree: "/tmp/obs" });
+  await observer.send({ type: "join", channel: "subs", watch: true });
+  const beforeObs = observer.events.filter((e) => e.type === "subchannel_event").length;
+  await leadAgain.send({ type: "subchannel_send", channel: "subs", name: "team2", text: "for observer" });
+  await new Promise((r) => setTimeout(r, 100));
+  const afterObs = observer.events.filter((e) => e.type === "subchannel_event").length;
+  await assert(
+    afterObs - beforeObs === 1,
+    `parent observer should receive subchannel send; got delta=${afterObs - beforeObs}`,
+  );
+
+  // Cleanup commit-2 clients.
+  observer.close();
+  boss.close();
+  leadAgain.close();
+  feAgain.close();
+  sec.close();
+  be.close();
 
   W.close();
   A.close(); B.close(); C.close();

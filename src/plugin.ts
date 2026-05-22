@@ -22,13 +22,15 @@ import {
   HISTORY_LIMIT,
   type BrokerEvent,
   type BrokerMsg,
+  type BrokerSubchannelEvent,
   type BrokerWhisperEvent,
   type ClientMsgInit,
 } from "./shared.js";
 
 type InboundPush =
   | (Omit<BrokerEvent, "type"> & { kind: "broadcast" })
-  | (Omit<BrokerWhisperEvent, "type"> & { kind: "whisper" });
+  | (Omit<BrokerWhisperEvent, "type"> & { kind: "whisper" })
+  | (Omit<BrokerSubchannelEvent, "type"> & { kind: "subchannel" });
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -154,6 +156,22 @@ class BrokerClient {
     // pushes into the agent — those are consumed by the chat CLI for live
     // roster display. Agents can call channel_roster on demand.
     if (msg.type === "roster_update") return;
+    if (msg.type === "subchannel_event") {
+      this.onPush({
+        kind: "subchannel",
+        channel: msg.channel,
+        subchannel: msg.subchannel,
+        from: msg.from,
+        text: msg.text,
+        at: msg.at,
+        seq: msg.seq,
+        audience: msg.audience,
+      });
+      return;
+    }
+    // subchannel_membership pushes are consumed by the chat CLI; agents
+    // can call channel_subchannel_list/roster on demand.
+    if (msg.type === "subchannel_membership") return;
     const p = this.pending.get(msg.reqId);
     if (!p) return;
     this.pending.delete(msg.reqId);
@@ -254,28 +272,44 @@ const server = new Server(
 // still poll via channel_history.
 function pushToClaude(push: InboundPush): void {
   const at = new Date(push.at).toISOString();
-  const params =
-    push.kind === "broadcast"
-      ? {
-          content: `[${push.channel}] ${push.from}: ${push.text}`,
-          meta: {
-            channel: push.channel,
-            from: push.from,
-            kind: "broadcast",
-            seq: String(push.seq),
-            at,
-          },
-        }
-      : {
-          content: `[${push.channel}] ${push.from} → ${push.to}: ${push.text}`,
-          meta: {
-            channel: push.channel,
-            from: push.from,
-            to: push.to,
-            kind: "whisper",
-            at,
-          },
-        };
+  let params: { content: string; meta: Record<string, string> };
+  if (push.kind === "broadcast") {
+    params = {
+      content: `[${push.channel}] ${push.from}: ${push.text}`,
+      meta: {
+        channel: push.channel,
+        from: push.from,
+        kind: "broadcast",
+        seq: String(push.seq),
+        at,
+      },
+    };
+  } else if (push.kind === "whisper") {
+    params = {
+      content: `[${push.channel}] ${push.from} → ${push.to}: ${push.text}`,
+      meta: {
+        channel: push.channel,
+        from: push.from,
+        to: push.to,
+        kind: "whisper",
+        at,
+      },
+    };
+  } else {
+    // subchannel
+    params = {
+      content: `[${push.channel}/${push.subchannel}] ${push.from}: ${push.text}`,
+      meta: {
+        channel: push.channel,
+        subchannel: push.subchannel,
+        from: push.from,
+        kind: "subchannel",
+        seq: String(push.seq),
+        audience: push.audience.join(","),
+        at,
+      },
+    };
+  }
   // Cast to any: notifications/claude/channel is a Claude-Code-specific
   // method not in the MCP base spec, so the SDK's ServerNotification union
   // doesn't include it. The transport layer accepts arbitrary JSON-RPC
@@ -414,6 +448,140 @@ const TOOLS = [
     },
   },
   {
+    name: "channel_subchannel_create",
+    description:
+      "Create a new subchannel within a parent channel — a named sub-team that shares messages only among its members. Use subchannels (instead of channel_send broadcasts) for narrow-audience traffic that wastes input tokens on sessions that don't need it. Common pattern: orchestrator creates 'schema-team' under '#gl-module' with members [@fe, @be] and uses channel_subchannel_send for DB-coordination messages instead of broadcasting them to every worker.\n\n" +
+      "MEMBERSHIP IS BY ALIAS — the broker remembers your alias as the creator. If your session restarts under the same alias, you transparently regain admin (creator) powers. Members listed in `members` are added by alias; their sessions auto-reattach on next parent-channel join. Initial members must already be in the parent channel.\n\n" +
+      "Returns the new subchannel's full state (members with online status, creator, message count). Subscribers see subchannel sends arrive as `<channel ... subchannel=\"<name>\" audience=\"<csv>\">` tags.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel: { type: "string", description: "Parent channel name (you must already be a member)." },
+        name: { type: "string", description: "Subchannel name — unique within the parent." },
+        members: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional initial member aliases. Each must already be a member of the parent channel. The creator is always added implicitly.",
+        },
+      },
+      required: ["channel", "name"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "channel_subchannel_invite",
+    description:
+      "Add a parent-channel member alias to a subchannel. Creator-only (or admin-bypass via MCP_CHANNELS_ADMINS). The invitee must already be a member of the parent channel — subchannels are subsets, not gateways. If the invitee is currently online, they're activated immediately; otherwise their alias is recorded and they're auto-reattached on next parent-join.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel: { type: "string" },
+        name: { type: "string" },
+        alias: { type: "string", description: "Alias of the parent-channel member to invite." },
+      },
+      required: ["channel", "name", "alias"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "channel_subchannel_kick",
+    description:
+      "Remove a member from a subchannel by alias. Creator-only (or admin). Cannot kick the creator — use channel_subchannel_dissolve instead if you want to end the subchannel.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel: { type: "string" },
+        name: { type: "string" },
+        alias: { type: "string" },
+      },
+      required: ["channel", "name", "alias"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "channel_subchannel_leave",
+    description:
+      "Leave a subchannel. If you are the creator, this dissolves the subchannel (kicks all members and removes it). Otherwise just removes you from the member list. Use channel_subchannel_dissolve if you want to be explicit about dissolving.",
+    inputSchema: {
+      type: "object",
+      properties: { channel: { type: "string" }, name: { type: "string" } },
+      required: ["channel", "name"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "channel_subchannel_dissolve",
+    description:
+      "Dissolve a subchannel: kicks every member and removes it. Creator-only (or admin). Use when the sub-team is finished and you want to make it explicit (vs. letting it sit and eventually auto-archive once that feature lands).",
+    inputSchema: {
+      type: "object",
+      properties: { channel: { type: "string" }, name: { type: "string" } },
+      required: ["channel", "name"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "channel_subchannel_send",
+    description:
+      "Send a message to all members of a subchannel. Fan-out is limited to the subchannel's audience (plus parent-channel observers) — this is the primary tool for narrow-audience messages that would otherwise waste tokens via channel_send broadcasts. Members see the message as a `<channel ... subchannel=\"<name>\" audience=\"<csv-of-aliases>\">` tag.\n\n" +
+      "AUDIENCE VISIBILITY: call channel_subchannel_list FIRST (cheap; returns current members with online status) to confirm the recipient set matches your intent before sending sensitive content. The send response also echoes the audience so you can verify post-send.\n\n" +
+      "Use \\n for multi-paragraph content; newlines are preserved end-to-end.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel: { type: "string" },
+        name: { type: "string" },
+        text: { type: "string" },
+      },
+      required: ["channel", "name", "text"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "channel_subchannel_list",
+    description:
+      "List subchannels you're a member of under a parent channel. Each entry includes the creator, all member aliases with online/offline status, lifetime message count, and lastActivityAt timestamp. Ordered by most recent activity first — quick way to see which sub-teams are active vs idle.\n\n" +
+      "ADMIN: pass `all: true` (requires MCP_CHANNELS_ADMINS membership) to see EVERY subchannel under the parent, not just those you're in. Useful for the orchestrator role to audit / re-balance audience.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel: { type: "string" },
+        all: { type: "boolean", description: "Admin-only: include subchannels you're not a member of." },
+      },
+      required: ["channel"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "channel_subchannel_roster",
+    description:
+      "Fresh check of a specific subchannel's membership — same data as the channel_subchannel_list entry but for one named subchannel only. Use as a pre-flight before sending if you need a guaranteed-fresh snapshot (vs. relying on a list call from earlier in the turn).",
+    inputSchema: {
+      type: "object",
+      properties: { channel: { type: "string" }, name: { type: "string" } },
+      required: ["channel", "name"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "channel_subchannel_history",
+    description:
+      `Paginated history for a subchannel. Same cursor model as channel_history: {before?, after?, limit?} → {messages, hasMore}. Subchannel history is capped at 5000 messages (smaller than channel's 10000 because subchannels are typically more focused).\n\n` +
+      `TOKEN-SAVING PATTERN: for searching or summarizing across many messages, spawn a general-purpose subagent and have IT paginate through this tool. The subagent returns just the summary; raw messages never enter your conversation context.`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel: { type: "string" },
+        name: { type: "string" },
+        before: { type: "integer", minimum: 1 },
+        after: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 1, maximum: 200 },
+      },
+      required: ["channel", "name"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "channel_set_identity",
     description:
       "Set this session's display name (alias) for all channels. Call this ONCE near session start, before joining any channels, with a name that identifies what this session represents — typically the feature slug being worked on (e.g. 'w0-gl-foundation', 'spartan-revamp'). Peers in any joined channel will see this name as the `from` attribute on your broadcasts and whispers.\n\n" +
@@ -512,6 +680,76 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         if (!alias) return err("alias is required");
         const data = await broker.call({ type: "set_identity", alias });
         broker.alias = alias;
+        return ok(data);
+      }
+      case "channel_subchannel_create": {
+        const channel = String(args.channel || "");
+        const name = String(args.name || "");
+        const members = Array.isArray(args.members) ? args.members.map(String) : undefined;
+        if (!channel || !name) return err("channel and name are required");
+        const data = await broker.call({ type: "subchannel_create", channel, name, members });
+        return ok(data);
+      }
+      case "channel_subchannel_invite": {
+        const channel = String(args.channel || "");
+        const name = String(args.name || "");
+        const alias = String(args.alias || "");
+        if (!channel || !name || !alias) return err("channel, name, and alias are required");
+        const data = await broker.call({ type: "subchannel_invite", channel, name, alias });
+        return ok(data);
+      }
+      case "channel_subchannel_kick": {
+        const channel = String(args.channel || "");
+        const name = String(args.name || "");
+        const alias = String(args.alias || "");
+        if (!channel || !name || !alias) return err("channel, name, and alias are required");
+        const data = await broker.call({ type: "subchannel_kick", channel, name, alias });
+        return ok(data);
+      }
+      case "channel_subchannel_leave": {
+        const channel = String(args.channel || "");
+        const name = String(args.name || "");
+        if (!channel || !name) return err("channel and name are required");
+        const data = await broker.call({ type: "subchannel_leave", channel, name });
+        return ok(data);
+      }
+      case "channel_subchannel_dissolve": {
+        const channel = String(args.channel || "");
+        const name = String(args.name || "");
+        if (!channel || !name) return err("channel and name are required");
+        const data = await broker.call({ type: "subchannel_dissolve", channel, name });
+        return ok(data);
+      }
+      case "channel_subchannel_send": {
+        const channel = String(args.channel || "");
+        const name = String(args.name || "");
+        const text = String(args.text || "");
+        if (!channel || !name || !text) return err("channel, name, and text are required");
+        const data = await broker.call({ type: "subchannel_send", channel, name, text });
+        return ok(data);
+      }
+      case "channel_subchannel_list": {
+        const channel = String(args.channel || "");
+        const all = args.all === true ? true : undefined;
+        if (!channel) return err("channel is required");
+        const data = await broker.call({ type: "subchannel_list", channel, all });
+        return ok(data);
+      }
+      case "channel_subchannel_roster": {
+        const channel = String(args.channel || "");
+        const name = String(args.name || "");
+        if (!channel || !name) return err("channel and name are required");
+        const data = await broker.call({ type: "subchannel_roster", channel, name });
+        return ok(data);
+      }
+      case "channel_subchannel_history": {
+        const channel = String(args.channel || "");
+        const name = String(args.name || "");
+        const before = typeof args.before === "number" ? args.before : undefined;
+        const after = typeof args.after === "number" ? args.after : undefined;
+        const limit = typeof args.limit === "number" ? args.limit : undefined;
+        if (!channel || !name) return err("channel and name are required");
+        const data = await broker.call({ type: "subchannel_history", channel, name, before, after, limit });
         return ok(data);
       }
       default:

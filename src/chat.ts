@@ -155,11 +155,17 @@ interface Recipient {
 }
 
 interface Frame {
-  kind: "broadcast" | "whisper";
+  kind: "broadcast" | "whisper" | "subchannel";
   at: number;
   from: string;
+  // For broadcast: channel name. For whisper: recipient alias.
+  // For subchannel: the subchannel name (parent is always the chat's joined channel).
   to: string;
   text: string;
+  // Only set on subchannel frames — the alias list at send time (v1 audience
+  // display). Rendered as a dim "(audience: @a, @b, @c)" annotation under the
+  // header so humans see who the message went to.
+  audience?: string[];
 }
 
 let frames: Frame[] = [];
@@ -347,9 +353,24 @@ function renderMessageBlock(f: Frame, isSelf: boolean): string[] {
   const w = termWidth();
   const sep = ANSI.dim(rep("─", w));
   const fromTag = paintAlias(f.from);
-  const destTag = f.kind === "broadcast" ? paintChannel(f.to) : paintAlias(f.to);
+  // Destination tag varies by frame kind:
+  //   broadcast → #channel
+  //   whisper   → @alias
+  //   subchannel → #channel/subname  (parent's color over the full path)
+  let destTag: string;
+  if (f.kind === "broadcast") destTag = paintChannel(f.to);
+  else if (f.kind === "whisper") destTag = paintAlias(f.to);
+  else destTag = paintChannel(`${channel}/${f.to}`);
   const arrow = ANSI.dim("→");
   const ts = ANSI.dim(fmtTime(f.at));
+
+  // Audience line — only for subchannel frames (v1 read-only audience display).
+  // Lists the canonical roster at the moment of send so humans see who the
+  // message went to.
+  const audienceLine =
+    f.kind === "subchannel" && f.audience && f.audience.length
+      ? ANSI.dim(`(audience: ${f.audience.map((a) => "@" + a).join(", ")})`)
+      : null;
 
   // Box body sizing.
   const innerCap = Math.max(
@@ -374,24 +395,25 @@ function renderMessageBlock(f: Frame, isSelf: boolean): string[] {
     const headerContent = `${arrow} ${destTag}     ${ts}`;
     const headerIndent = " ".repeat(Math.max(0, w - SIDE_MARGIN - visibleLen(headerContent)));
     const boxIndent = " ".repeat(Math.max(0, w - SIDE_MARGIN - boxOuter));
-    return [
-      sep,
-      `${headerIndent}${headerContent}`,
-      `${boxIndent}${top}`,
-      ...bodyLines.map((b) => `${boxIndent}${b}`),
-      `${boxIndent}${bottom}`,
-    ];
+    const lines = [sep, `${headerIndent}${headerContent}`];
+    if (audienceLine) {
+      const audIndent = " ".repeat(Math.max(0, w - SIDE_MARGIN - visibleLen(audienceLine)));
+      lines.push(`${audIndent}${audienceLine}`);
+    }
+    lines.push(`${boxIndent}${top}`);
+    bodyLines.forEach((b) => lines.push(`${boxIndent}${b}`));
+    lines.push(`${boxIndent}${bottom}`);
+    return lines;
   } else {
     // Header: " h:mm AM     @from     →     #dest" left-aligned.
     const header = ` ${ts}     ${fromTag}     ${arrow}     ${destTag}`;
     const boxIndent = " ".repeat(Math.min(13, Math.max(0, w - boxOuter - SIDE_MARGIN)));
-    return [
-      sep,
-      header,
-      `${boxIndent}${top}`,
-      ...bodyLines.map((b) => `${boxIndent}${b}`),
-      `${boxIndent}${bottom}`,
-    ];
+    const lines = [sep, header];
+    if (audienceLine) lines.push(`${boxIndent}${audienceLine}`);
+    lines.push(`${boxIndent}${top}`);
+    bodyLines.forEach((b) => lines.push(`${boxIndent}${b}`));
+    lines.push(`${boxIndent}${bottom}`);
+    return lines;
   }
 }
 
@@ -740,7 +762,23 @@ async function main(): Promise<void> {
       roster = msg.roster;
       reconcileRecipient();
       paint();
+    } else if (msg.type === "subchannel_event") {
+      // v1 read-only render: show the subchannel send with audience snapshot.
+      const f: Frame = {
+        kind: "subchannel",
+        at: msg.at,
+        from: msg.from,
+        to: msg.subchannel,
+        text: msg.text,
+        audience: msg.audience,
+      };
+      frames.push(f);
+      appendFrame(f);
+      paint();
     }
+    // subchannel_membership pushes intentionally ignored in v1 — no chat-side
+    // subchannel UI changes; full subchannel management is agent-driven via
+    // the MCP plugin tools.
   });
 
   // Enter the TUI.

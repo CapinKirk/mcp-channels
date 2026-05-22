@@ -105,6 +105,85 @@ export interface ClientWhisper {
   text: string;
 }
 
+// --- Subchannel ops --------------------------------------------------------
+//
+// Subchannels live inside a parent channel. Membership is keyed by alias (not
+// sessionId), so a session that restarts under the same alias is auto-reattached
+// to all its subchannels in that parent. Admin (invite/kick/dissolve/archive)
+// is creator-led (creatorAlias) OR a global admin (MCP_CHANNELS_ADMINS env).
+
+export interface ClientSubchannelCreate {
+  type: "subchannel_create";
+  reqId: number;
+  channel: string;            // parent channel
+  name: string;               // unique within parent
+  members?: string[];         // initial member aliases (parent-channel members only)
+}
+
+export interface ClientSubchannelInvite {
+  type: "subchannel_invite";
+  reqId: number;
+  channel: string;
+  name: string;
+  alias: string;              // alias of a current parent-channel member
+}
+
+export interface ClientSubchannelKick {
+  type: "subchannel_kick";
+  reqId: number;
+  channel: string;
+  name: string;
+  alias: string;
+}
+
+export interface ClientSubchannelLeave {
+  type: "subchannel_leave";
+  reqId: number;
+  channel: string;
+  name: string;
+}
+
+export interface ClientSubchannelDissolve {
+  type: "subchannel_dissolve";
+  reqId: number;
+  channel: string;
+  name: string;
+}
+
+export interface ClientSubchannelSend {
+  type: "subchannel_send";
+  reqId: number;
+  channel: string;
+  name: string;
+  text: string;
+}
+
+export interface ClientSubchannelList {
+  type: "subchannel_list";
+  reqId: number;
+  channel: string;
+  // Admin-only: include every subchannel under the parent, not just those the
+  // caller is a member of. Non-admin requests with all=true are rejected.
+  all?: boolean;
+}
+
+export interface ClientSubchannelRoster {
+  type: "subchannel_roster";
+  reqId: number;
+  channel: string;
+  name: string;
+}
+
+export interface ClientSubchannelHistory {
+  type: "subchannel_history";
+  reqId: number;
+  channel: string;
+  name: string;
+  before?: number;
+  after?: number;
+  limit?: number;
+}
+
 export type ClientMsg =
   | ClientRegister
   | ClientJoin
@@ -114,7 +193,16 @@ export type ClientMsg =
   | ClientSend
   | ClientHistory
   | ClientSetIdentity
-  | ClientWhisper;
+  | ClientWhisper
+  | ClientSubchannelCreate
+  | ClientSubchannelInvite
+  | ClientSubchannelKick
+  | ClientSubchannelLeave
+  | ClientSubchannelDissolve
+  | ClientSubchannelSend
+  | ClientSubchannelList
+  | ClientSubchannelRoster
+  | ClientSubchannelHistory;
 
 // Distributive Omit so each variant of ClientMsg keeps its own discriminator
 // (`type`) and payload fields after stripping `reqId`.
@@ -165,12 +253,40 @@ export interface BrokerRosterUpdate {
   alias: string; // the alias of whoever just joined or left
 }
 
+// Pushed to every active member of a subchannel (and to parent-channel
+// observers) on each subchannel send. `audience` is a snapshot of the
+// canonical memberAliases at the moment of send — the chat CLI renders this
+// so humans see who the message went to (v1 audience-display).
+export interface BrokerSubchannelEvent {
+  type: "subchannel_event";
+  channel: string;       // parent
+  subchannel: string;
+  from: string;
+  text: string;
+  at: number;
+  seq: number;
+  audience: string[];    // aliases of subchannel members at send time
+}
+
+// Pushed to subchannel members + parent observers on every membership change.
+export interface BrokerSubchannelMembership {
+  type: "subchannel_membership";
+  channel: string;       // parent
+  subchannel: string;
+  event: "invite" | "kick" | "leave" | "dissolve" | "create";
+  alias: string;         // the alias the event applies to
+  memberAliases: string[]; // post-change canonical roster
+  creatorAlias: string;
+}
+
 export type BrokerMsg =
   | BrokerOk
   | BrokerError
   | BrokerEvent
   | BrokerWhisperEvent
-  | BrokerRosterUpdate;
+  | BrokerRosterUpdate
+  | BrokerSubchannelEvent
+  | BrokerSubchannelMembership;
 
 export interface ChannelMessage {
   seq: number;
@@ -184,4 +300,33 @@ export interface RosterEntry {
   sessionId: string;
   worktree: string;
   joinedAt: number;
+  // True when this alias is in MCP_CHANNELS_ADMINS — has broker-wide bypass on
+  // subchannel admin operations. Exposed so all members can see who's admin.
+  admin?: boolean;
+}
+
+// Returned in the channel_join response, one entry per subchannel the joining
+// session's alias is a member of. The session is auto-reattached to each.
+export interface SubchannelJoinInfo {
+  name: string;
+  creatorAlias: string;
+  memberAliases: string[];
+  archived: boolean;
+  history: ChannelMessage[];   // tail of recent (size capped by broker default)
+}
+
+export interface SubchannelMemberInfo {
+  alias: string;
+  online: boolean;
+  joinedAt: number;
+}
+
+// Returned by subchannel_list — one entry per subchannel.
+export interface SubchannelListEntry {
+  name: string;
+  creatorAlias: string;
+  members: SubchannelMemberInfo[];
+  messageCount: number;
+  lastActivityAt: number;
+  archived: boolean;
 }
