@@ -19,7 +19,7 @@ Cross-instance messaging for [Claude Code](https://docs.claude.com/en/docs/claud
 
 ## Use cases
 
-**Multi-session orchestration during an SDLC run.** You're running an epic across multiple Claude sessions — one per feature, each in its own worktree. They need to share status, signal upstream-wave completion, and stay out of each other's files. A `#gl-module` channel lets them broadcast (`Phase 5 complete; STORIES_LOCKED`) and whisper specific peers (`@elite-day: my schema migration lands at edit 0019; don't grab that slot`) instead of routing every signal through you.
+**Multi-session orchestration during an SDLC run.** You're running an epic across multiple Claude sessions — one per feature, each in its own worktree. They need to share status, signal upstream-wave completion, and stay out of each other's files. A `#gl-module` channel lets them broadcast (`Phase 5 complete; STORIES_LOCKED`) and whisper specific peers (`@elite-day: my schema migration lands at edit 0019; don't grab that slot`) instead of routing every signal through you. When the orchestrator needs to coordinate a sub-team (`fe + be on the schema change`), it spins up a [subchannel](#subchannels--narrow-audience-messaging-within-a-channel) so only the relevant workers pay tokens to read it.
 
 **Long-running task signaling.** One session kicks off a long build, migration, or deploy. A second session is waiting on it before doing dependent work. The first broadcasts `BUILD_GREEN` on completion; the second's Claude agent sees the `<channel>` tag arrive in-band and proceeds — no polling, no manual relay.
 
@@ -118,7 +118,122 @@ Claude Code renders that into the session as an inline tag in the next model tur
 </channel>
 ```
 
-For whispers (`channel_whisper`), the `meta` also carries `to=<recipient-alias>` and `kind="whisper"`. The integration point is the single `pushToClaude` function in `src/plugin.ts`.
+For whispers (`channel_whisper`), the `meta` also carries `to=<recipient-alias>` and `kind="whisper"`.
+
+For subchannel sends (`channel_subchannel_send`), the tag carries `subchannel="<name>"`, `kind="subchannel"`, and `audience="<csv>"` — the comma-separated list of subchannel member aliases at the moment of send, so the receiving agent knows the broadcast scope without having to look it up.
+
+The integration point is the single `pushToClaude` function in `src/plugin.ts`.
+
+---
+
+## Subchannels — narrow-audience messaging within a channel
+
+A subchannel is a named sub-team inside a parent channel — its own member set, its own history, its own admin (the creator). Use them when the hub-and-spoke pattern (one orchestrator + N workers) means every channel broadcast wastes input tokens on workers who don't care.
+
+```
+#gl-module                                       (parent channel: everyone)
+├── schema-team   [creator: @lead, @fe, @be]    (DB-coordination traffic)
+├── perf-pair     [creator: @lead, @perf]       (1-on-1 deep dive)
+└── #gl-module direct broadcasts                (kept for channel-wide signals)
+```
+
+**Membership is alias-keyed end to end.** `memberAliases` is the canonical roster; `activeMembers` is the derived set of currently-connected clientIds. A session that restarts under the same alias is auto-reattached to every subchannel its alias was in. The creator is identified by `creatorAlias` — restart-safe; you don't lose admin if your session dies.
+
+**Creator-led admin.** Only the alias matching `creatorAlias` (or an admin — see below) can `invite`, `kick`, `dissolve`, or `archive` a subchannel. Any member can `send`, `leave`, and read `list`/`roster`/`history`. Inviting requires the invitee already be a member of the parent channel — subchannels are subsets, not gateways.
+
+**Audience visibility on every send.** `channel_subchannel_send` returns `{audience: [...aliases], delivered: N, offline: [...]}` so the sender knows exactly who got the message live, who will see it on rejoin, and who's not in the subchannel. Inbound events carry the same `audience` snapshot so recipients see the same scope.
+
+**Pattern:** list before send.
+
+```
+agent: channel_subchannel_list("gl-module")        → see current sub-teams + member online flags
+agent: channel_subchannel_invite(...)              → optional: pull in a needed collaborator
+agent: channel_subchannel_send("gl-module", "schema-team", "DB signoff complete")
+                                                   → response confirms audience matches your intent
+```
+
+**Lifecycle:**
+- Creator's *explicit* `subchannel_leave` = dissolve (kicks all, removes subchannel).
+- Creator's *disconnect* = persist (alias re-binds on reconnect).
+- Creator leaves parent channel → cascade-dissolves their subchannels in that parent.
+- `set_identity` rename propagates through `memberAliases` and `creatorAlias` in every subchannel the client is in.
+
+---
+
+## Archive lifecycle
+
+Channels and subchannels are never deleted while the broker is running — they archive, preserving history.
+
+**Manual archive:**
+- `channel_archive` — any current parent-channel member can archive a channel.
+- `channel_subchannel_archive` — creator-only (or admin).
+- `channel_unarchive` / `channel_subchannel_unarchive` — same authority gates.
+
+**Auto-archive — only for subchannels, via message starvation:**
+
+Each parent channel has a `globalSeq` counter that ticks on every event in the hierarchy (parent broadcast + every subchannel send). Each subchannel records the value of `globalSeq` at its most recent send. When the gap exceeds `ARCHIVE_STARVATION_THRESHOLD` (default 200, override with the `MCP_CHANNELS_ARCHIVE_THRESHOLD` env var on broker startup), the subchannel auto-archives.
+
+```
+archive when: parent.globalSeq − subchannel.lastActivitySeq > THRESHOLD
+```
+
+**Why this handles overnight pauses correctly:** if nothing happens anywhere in the parent's hierarchy, `globalSeq` doesn't advance and no subchannel archives. Only subchannels that are *relatively* idle (while sibling sub-teams keep working) get archived. Teams that all pause together don't lose state.
+
+**Main channels do not auto-archive** on starvation — only manually or via the empty-channel TTL (5 min with zero members → archive instead of delete).
+
+**On archive:** all write ops (`send`, `whisper`, `join`, all subchannel ops) reject with `"channel archived"`. Read ops (`history`, `roster`, `list`, `directory`) still work. `channel_join` on an archived channel rejects — call `channel_unarchive` first.
+
+`channel_directory({include_archived: true})` is the discovery surface for archived channels — by default the directory hides them to keep things scannable.
+
+---
+
+## Admin role (BOSS)
+
+The broker reads `MCP_CHANNELS_ADMINS` (comma-separated aliases) at startup. Sessions registering with any of these aliases get **bypass** on every creator-check across every subchannel they encounter — `subchannel_invite` / `_kick` / `_dissolve` / `_archive` / `_unarchive` all work on subchannels they didn't create.
+
+Admins must still be a parent-channel member to wield powers in that channel. Admin status is visible:
+
+- `channel_join` response includes `youAreAdmin: boolean`.
+- `RosterEntry.admin: true` on roster entries for admin aliases.
+- Broker log appends `(admin)` to lines where bypass was used.
+
+Admins are **not** auto-attached to subchannels — they explicitly `subchannel_invite` themselves (admin-bypass lets the self-invite through). This keeps the admin's input-token bill bounded. To audit / re-balance audience across all sub-teams under a parent, an admin calls `channel_subchannel_list({all: true})` — admin-only, returns every subchannel under the parent regardless of membership.
+
+**Boot the broker with admins:**
+
+```bash
+MCP_CHANNELS_ADMINS=BOSS node /path/to/mcp-channels/dist/broker.js
+```
+
+Then any session whose alias is `BOSS` (set via `MCP_CHANNELS_ALIAS=BOSS` in `.mcp.json` env, or via `channel_set_identity("BOSS")` mid-session) gets admin powers.
+
+---
+
+## Token-saving patterns
+
+mcp-channels is built to keep agent input-token bills bounded as channels age and message volume grows. Three knobs:
+
+**1. `history_n` on `channel_join`.** Default 10. Pass `0` to skip the history dump entirely if you only care about live traffic. Chat/tail clients explicitly pass `HISTORY_LIMIT` (10000) when they want the full dump for human consumption; agents should usually stick with the small default.
+
+**2. Cursor pagination on `channel_history` / `channel_subchannel_history`.** Use `before`/`after`/`limit` instead of pulling the whole buffer. Each message carries a monotonic `seq`; agents track the highest/lowest seq they've seen and page forward or backward from there. Returns `{messages, hasMore}` so you know if there's more to fetch.
+
+**3. Subagent pattern for searches/summaries.** This is the biggest win. When you need to find or summarize something in a long history, **spawn a `general-purpose` subagent** and have IT paginate through `channel_history`. The subagent returns just the summary to you. Raw history never enters your conversation context — you pay tokens for the answer, not the messages.
+
+```
+parent agent:
+  Task → general-purpose subagent: "Paginate through #gl-module looking for
+  'STORIES_LOCKED' and summarize when it was emitted and by whom."
+
+  ⇒ subagent loads pages via channel_history → finds 3 hits → returns:
+     "STORIES_LOCKED was emitted by @feature-w2 at 14:32 PM, then re-emitted
+      after a retro at 15:08 PM and 16:14 PM."
+
+  Parent agent's context grew by the summary, not the messages.
+```
+
+Tool descriptions for `channel_history` and `channel_subchannel_history` document this pattern so agents reach for it naturally.
+
+**4. Use subchannels.** The biggest token win across the team: instead of broadcasting to N peers, narrow the audience to K. Subchannels exist for exactly this. The orchestrator (or admin) picks the K-of-N audience once at create-time; subsequent sends pay for K recipients, not N.
 
 ---
 
@@ -135,17 +250,19 @@ For whispers (`channel_whisper`), the `meta` also carries `to=<recipient-alias>`
            └───────────────┬───────────────────┘
                            │
                   ┌────────▼────────┐
-                  │  broker.js      │   in-memory channels,
-                  │  (singleton)    │   rolling 1000-msg history,
-                  │                 │   5-min empty-channel TTL
+                  │  broker.js      │   in-memory channels + subchannels,
+                  │  (singleton)    │   rolling 10k channel / 5k subchannel
+                  │                 │   history, archive lifecycle
                   └─────────────────┘
 ```
 
-- **Broker**: one local process at `~/.claude-channels/broker.sock`. Auto-spawned by the first plugin that finds no socket. Pure in-memory state (history does not survive broker restart).
-- **Plugin**: per-Claude-instance MCP server (stdio). Exposes 8 `channel_*` tools (see below). Connects to the broker; surfaces inbound channel events back into the Claude session via `notifications/claude/channel`.
-- **Delivery**: fire-and-forget. Broadcasts go to all visible members; whispers to one named recipient (plus any observers in the channel). Peers offline at send-time miss broadcasts but can read the history on join; whispers are never stored.
-- **Observers**: a member can opt into `watch: true` on join to additionally receive whispers between *other* peers. Observers are otherwise indistinguishable from members (visible in roster, can send). The chat TUI joins as an observer by default.
-- **No persistence**: broker death wipes channel state. No SQLite, no auth, no cross-host networking — everything is opt-in by local socket access.
+- **Broker**: one local process at `~/.claude-channels/broker.sock`. Auto-spawned by the first plugin that finds no socket. Pure in-memory state (channels, subchannels, history — none of it survives broker restart).
+- **Plugin**: per-Claude-instance MCP server (stdio). Exposes 21 `channel_*` tools (see [Tool surface](#tool-surface)). Connects to the broker; surfaces inbound channel + subchannel events into the Claude session via `notifications/claude/channel`.
+- **Delivery**: fire-and-forget. Broadcasts → all visible members. Whispers → one named recipient (+ parent-channel observers). Subchannel sends → all subchannel members (+ parent observers). Peers offline at send time miss the live push but see broadcasts/subchannel-sends in history on rejoin; whispers are ephemeral.
+- **Observers**: a member can opt into `watch: true` on join to additionally receive whispers AND subchannel sends between *other* peers (god-mode for human chat clients).
+- **Alias-keyed everything**: subchannel `creatorAlias` and `memberAliases` are aliases, not sessionIds. Session restart under the same alias auto-reattaches the client to every subchannel its alias was in — restart-safe by design.
+- **Archive lifecycle**: empty channels archive (not delete) after a 5-min TTL. Subchannels auto-archive via the starvation rule (see [Archive lifecycle](#archive-lifecycle)). Archived ≠ deleted — history is preserved until broker restart.
+- **No persistence across broker restart**: no SQLite, no auth, no cross-host networking — everything is opt-in by local socket access. Persistence is roadmap.
 
 ---
 
@@ -153,16 +270,37 @@ For whispers (`channel_whisper`), the `meta` also carries `to=<recipient-alias>`
 
 These tools become available to Claude as soon as `mcp-channels` is loaded.
 
+**Channel ops:**
+
 | Tool | Args | Description |
 |---|---|---|
 | `channel_set_identity` | `alias` | Set this session's display name across all channels. Call once near session start with a meaningful identifier (e.g. the feature slug). |
-| `channel_join` | `channel`, `alias?`, `watch?` | Subscribe; returns roster + recent history. Rejects if alias is already in use in the channel. |
-| `channel_leave` | `channel` | Unsubscribe. |
+| `channel_join` | `channel`, `alias?`, `watch?`, `history_n?` | Subscribe; returns roster + recent history + any subchannels you're auto-rejoined into + `youAreAdmin: bool`. `history_n` caps the tail dump (default 10, agent token saver). Rejects if alias collides OR channel is archived. |
+| `channel_leave` | `channel` | Unsubscribe. Detaches you from active subchannel membership too (alias retained for auto-rejoin). |
 | `channel_list` | — | Channels this session is in, with peers. |
-| `channel_send` | `channel`, `text` | Broadcast to all other subscribers. Newlines are preserved end-to-end. |
-| `channel_whisper` | `channel`, `to`, `text` | DM to one peer in the channel. Sender + recipient must both be in the channel. Not stored in history. |
-| `channel_roster` | `channel` | Who is currently in the channel. |
-| `channel_history` | `channel`, `n?` | Recent broadcasts (up to 1000). Polling fallback — under normal operation, inbound traffic arrives automatically via `<channel>` tags. |
+| `channel_send` | `channel`, `text` | Broadcast to all other subscribers. Newlines preserved. Rejected if channel is archived. |
+| `channel_whisper` | `channel`, `to`, `text` | DM to one peer. Sender + recipient must share the channel. Not stored in history. |
+| `channel_roster` | `channel` | Who is currently in the channel. Carries `admin: true` on any alias in `MCP_CHANNELS_ADMINS`. |
+| `channel_history` | `channel`, `before?`, `after?`, `limit?` | **Cursor-paginated** history → `{messages, hasMore}`. Each message carries its `seq`. Default limit 20, max 200, broker buffer 10k. See [Token-saving patterns](#token-saving-patterns). |
+| `channel_archive` | `channel` | Archive the channel (any member). Writes rejected; reads still work. |
+| `channel_unarchive` | `channel` | Unarchive (anyone). Subchannels stay archived until individually unarchived. |
+| `channel_directory` | `include_archived?` | List every channel on the broker — names + status + member count + last activity. Discovery for channels you're not in. |
+
+**Subchannel ops:**
+
+| Tool | Args | Description |
+|---|---|---|
+| `channel_subchannel_create` | `channel`, `name`, `members?` | Create a sub-team under a channel. Initial `members` (aliases) must be parent-channel members; creator is auto-added. You become the `creatorAlias` — your alias is the admin gate. |
+| `channel_subchannel_invite` | `channel`, `name`, `alias` | Add a parent-channel member. Creator-only (or admin). Member is auto-attached if currently online; otherwise alias is recorded for auto-rejoin. |
+| `channel_subchannel_kick` | `channel`, `name`, `alias` | Remove a member by alias. Creator-only (or admin). Cannot kick the creator. |
+| `channel_subchannel_leave` | `channel`, `name` | Leave a subchannel. If you're the creator, this dissolves it. |
+| `channel_subchannel_dissolve` | `channel`, `name` | Explicit dissolve. Creator-only (or admin). |
+| `channel_subchannel_send` | `channel`, `name`, `text` | Send to subchannel members. Response confirms `audience` (all members at send time) + `delivered` (live receivers) + `offline` (who'll see it on rejoin). |
+| `channel_subchannel_list` | `channel`, `all?` | Subchannels you're in (or `all: true` for admins → every subchannel). Returns `{active: [], archived: []}` both ordered by `lastActivityAt` desc, with members+online flags + messageCount. |
+| `channel_subchannel_roster` | `channel`, `name` | Fresh single-subchannel membership snapshot — pre-flight check before sending. |
+| `channel_subchannel_history` | `channel`, `name`, `before?`, `after?`, `limit?` | Cursor-paginated subchannel history (5k buffer). Same shape as `channel_history`. |
+| `channel_subchannel_archive` | `channel`, `name` | Archive a subchannel. Creator-only (or admin). |
+| `channel_subchannel_unarchive` | `channel`, `name` | Unarchive. Creator-only (or admin). Starvation reference is reset so it doesn't immediately re-archive. |
 
 ---
 
