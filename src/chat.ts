@@ -170,6 +170,21 @@ let inputCursor = 0;
 let scrollFromBottom = 0;
 let statusFlash: string | null = null;
 let statusFlashTimer: NodeJS.Timeout | null = null;
+let showRoster = false; // toggled with ctrl-r: expand the full member list
+
+// A roster entry is a terminal client (chat / tail viewer), not a Claude
+// agent, if its sessionId carries the client prefix. Used to keep human
+// viewers out of the "online" count and mark them as observers in the panel.
+function isViewerSession(sessionId: string): boolean {
+  return sessionId.startsWith("chat-") || sessionId.startsWith("tail-");
+}
+
+function agentPeers(): RosterEntry[] {
+  return roster.filter((r) => r.alias !== alias && !isViewerSession(r.sessionId));
+}
+function viewerPeers(): RosterEntry[] {
+  return roster.filter((r) => r.alias !== alias && isViewerSession(r.sessionId));
+}
 
 // ---------------------------------------------------------------------------
 // Layout constants
@@ -199,8 +214,34 @@ function inputContentRows(): number {
 function inputBoxHeight(): number {
   return inputContentRows() + 2; // top + content + bottom
 }
+
+// The expandable roster panel (ctrl-r). Rendered below the status bar. Lists
+// every agent peer one per line (color-coded), capped at a fraction of the
+// screen with a "+N more" overflow line, plus a dim summary of any human
+// viewers. Returns [] when collapsed.
+function rosterPanelLines(): string[] {
+  if (!showRoster) return [];
+  const agents = agentPeers();
+  const viewers = viewerPeers();
+  const lines: string[] = [];
+  lines.push(ANSI.dim(`── online: ${agents.length} ` + rep("─", Math.max(0, termWidth() - 14))));
+  const maxRows = Math.max(3, Math.floor(termHeight() / 3));
+  const shown = agents.slice(0, maxRows);
+  for (const a of shown) lines.push(`  ${paintAlias(a.alias)}`);
+  if (agents.length > shown.length) {
+    lines.push(ANSI.dim(`  +${agents.length - shown.length} more`));
+  }
+  if (viewers.length) {
+    lines.push(ANSI.dim(`  ${viewers.length} watching: ${viewers.map((v) => v.alias).join(", ")}`));
+  }
+  return lines;
+}
+function rosterPanelHeight(): number {
+  return rosterPanelLines().length;
+}
+
 function messagesHeight(): number {
-  return Math.max(1, termHeight() - inputBoxHeight() - STATUS_HEIGHT);
+  return Math.max(1, termHeight() - inputBoxHeight() - STATUS_HEIGHT - rosterPanelHeight());
 }
 
 // ---------------------------------------------------------------------------
@@ -508,17 +549,28 @@ function paint(): void {
   out(clipVisible(bottomBorder, w));
 
   // --- Status bar ---
-  out(moveTo(1, h));
+  // Sits just above the (optional) roster panel; not necessarily the last row.
+  const panelLines = rosterPanelLines();
+  const statusRow = h - panelLines.length;
+  out(moveTo(1, statusRow));
   out(CLEAR_LINE);
   if (statusFlash) {
     out(clipVisible(ANSI.yellow(statusFlash), w));
   } else {
     const channelTag = paintChannel(channel);
-    const peers = roster.filter((r) => r.alias !== alias).map((r) => paintAlias(r.alias));
-    const rosterStr = peers.length ? peers.join(" ") : ANSI.dim("(only you)");
-    const hint = ANSI.dim("shift+tab cycle · shift+enter newline · ctrl-c exit");
-    const status = `${channelTag}  ·  ${rosterStr}  ·  ${hint}`;
+    const n = agentPeers().length;
+    const onlineStr = `${n} online`;
+    const toggleHint = showRoster ? "ctrl-r hide" : "ctrl-r names";
+    const hint = ANSI.dim(`${toggleHint} · shift+tab cycle · shift+enter newline · ctrl-c exit`);
+    const status = `${channelTag}  ·  ${onlineStr}  ·  ${hint}`;
     out(clipVisible(status, w));
+  }
+
+  // --- Roster panel (ctrl-r) — below the status bar ---
+  for (let i = 0; i < panelLines.length; i++) {
+    out(moveTo(1, statusRow + 1 + i));
+    out(CLEAR_LINE);
+    out(clipVisible(panelLines[i], w));
   }
 
   // --- Cursor placement ---
@@ -620,6 +672,7 @@ function parseKey(seq: string): Key {
   if (seq === "\x04") return { name: "d", ctrl: true };
   if (seq === "\x01") return { name: "a", ctrl: true };
   if (seq === "\x05") return { name: "e", ctrl: true };
+  if (seq === "\x12") return { name: "r", ctrl: true };
   if (seq === "\x15") return { name: "u", ctrl: true };
   if (seq === "\x17") return { name: "w", ctrl: true };
 
@@ -825,6 +878,11 @@ async function main(): Promise<void> {
     }
     if (key.name === "tab" && key.shift) return cycleRecipient(1);
     if (key.name === "tab") return cycleRecipient(-1);
+    if (key.name === "r" && key.ctrl) {
+      showRoster = !showRoster;
+      paint();
+      return;
+    }
 
     // Enter handling: plain enter submits; shift / alt / ctrl variants insert a newline.
     if (key.name === "enter") {

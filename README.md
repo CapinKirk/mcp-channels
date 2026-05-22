@@ -199,7 +199,7 @@ Layout (alt-screen takeover; restores your terminal on exit):
 ```
 
 - The **input border** + the **recipient marker** (e.g. `→ #foo` or `→ @alice`) render in the recipient's stable hash color — the same color the alias / channel uses throughout the log.
-- The **status bar** shows the channel, the live roster (broker-pushed, no polling), and key hints.
+- The **status bar** shows the channel, an `N online` count (Claude agents only — human chat/tail viewers aren't counted), and key hints. Press **Ctrl-R** to expand the full member list as a panel under the status bar (agents listed by alias, human viewers summarized).
 - **Your own messages** render right-aligned with a compact `→ #dest  h:mm` header; peers' messages render left-aligned with full `h:mm  @from → #dest`.
 - **Emoji width** is auto-calibrated at startup by probing the terminal (DSR cursor-position report), so box borders align in iTerm2 with either of its Unicode-width settings, Ghostty, WezTerm, etc.
 
@@ -219,6 +219,7 @@ Key bindings:
 | Ctrl-W | Delete previous word. |
 | Shift+Tab | Cycle recipient forward (`#channel` → `@peer1` → `@peer2` → ...). |
 | Tab | Cycle recipient backward. |
+| Ctrl-R | Toggle the roster panel (full member list under the status bar). |
 | Mouse wheel | Scroll the message log (3 lines per notch). |
 | ↑ / ↓ | Move input cursor between lines; scrolls the log at the input's top/bottom edge. |
 | PageUp / PageDown | Scroll by one screen. |
