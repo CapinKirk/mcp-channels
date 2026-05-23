@@ -29,6 +29,11 @@ import { hostname } from "node:os";
 import { ensureConnected, makeClient } from "./broker-client.js";
 import {
   ANSI,
+  ANSI_BOLD_OFF,
+  ANSI_BOLD_ON,
+  ANSI_ITALIC_OFF,
+  ANSI_ITALIC_ON,
+  applyMarkdown,
   colorCodeForAlias,
   fmtTime,
   paintAlias,
@@ -257,6 +262,37 @@ function messagesHeight(): number {
 }
 
 // ---------------------------------------------------------------------------
+// Markdown inline styling — applyMarkdown lives in colors.ts (shared with
+// tail). ensureStyleContinuity below patches up wrap boundaries.
+// ---------------------------------------------------------------------------
+
+// After word-wrap, an ANSI style span that started on one line and didn't
+// close before the line break will be killed by the box's RESET-bearing
+// border on the next line. Walk the wrapped lines tracking open bold/italic
+// state; prepend opening escapes on every line where a style is still open
+// from the previous line, and append the matching close before the line ends
+// so each rendered line is self-contained.
+function ensureStyleContinuity(lines: string[]): string[] {
+  let openBold = false;
+  let openItalic = false;
+  return lines.map((line) => {
+    const prefix = (openBold ? ANSI_BOLD_ON : "") + (openItalic ? ANSI_ITALIC_ON : "");
+    // Update state by walking the escapes on this line.
+    const re = /\x1b\[(\d+)m/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(line)) !== null) {
+      const code = parseInt(m[1], 10);
+      if (code === 1) openBold = true;
+      else if (code === 22 || code === 0) openBold = false;
+      if (code === 3) openItalic = true;
+      else if (code === 23 || code === 0) openItalic = false;
+    }
+    const suffix = (openItalic ? ANSI_ITALIC_OFF : "") + (openBold ? ANSI_BOLD_OFF : "");
+    return prefix + line + suffix;
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Wrapping helpers
 // ---------------------------------------------------------------------------
 
@@ -382,7 +418,11 @@ function renderMessageBlock(f: Frame, isSelf: boolean): string[] {
     BOX_MIN_WIDTH,
     Math.min(BOX_MAX_WIDTH, w - SIDE_MARGIN * 2 - BOX_PAD * 2 - 2),
   );
-  const wrapped = wrap(f.text, innerCap);
+  // Apply inline markdown (bold/italic) before wrap so the wrap sees the
+  // ANSI-laden text and width math via visibleLen stays correct.
+  // ensureStyleContinuity then patches up any style span that got split
+  // across a wrap boundary so each output line is self-contained.
+  const wrapped = ensureStyleContinuity(wrap(applyMarkdown(f.text), innerCap));
   const longest = wrapped.reduce((m, l) => Math.max(m, visibleLen(l)), 0);
   const inner = Math.max(BOX_MIN_WIDTH, Math.min(innerCap, longest));
   const barWidth = inner + BOX_PAD * 2;

@@ -11,6 +11,7 @@ import { hostname } from "node:os";
 import { ensureConnected, makeClient } from "./broker-client.js";
 import {
   ANSI,
+  applyMarkdown,
   fmtTime,
   icon,
   paintAlias,
@@ -52,14 +53,14 @@ for (let i = 0; i < argv.length; i++) {
 if (!channel) usage(2);
 
 function printLine(ts: number, from: string, text: string): void {
-  process.stdout.write(`${ANSI.dim(fmtTime(ts))}  ${icon("broadcast")} ${paintAlias(from)}  ${text}\n`);
+  process.stdout.write(`${ANSI.dim(fmtTime(ts))}  ${icon("broadcast")} ${paintAlias(from)}  ${applyMarkdown(text)}\n`);
 }
 
 function printWhisper(ts: number, from: string, to: string, text: string): void {
   // In tail (no watch mode), the only whispers received are ones addressed to
   // the tail's own alias — render with the inbound-whisper glyph.
   process.stdout.write(
-    `${ANSI.dim(fmtTime(ts))}  ${icon("whisperIn")} ${paintAlias(from)} ${ANSI.magenta("→")} ${paintAlias(to)}  ${text}\n`,
+    `${ANSI.dim(fmtTime(ts))}  ${icon("whisperIn")} ${paintAlias(from)} ${ANSI.magenta("→")} ${paintAlias(to)}  ${applyMarkdown(text)}\n`,
   );
 }
 
@@ -68,7 +69,7 @@ function printSubchannel(ts: number, parent: string, subname: string, from: stri
     ? ANSI.dim(`  (audience: ${audience.map((a) => "@" + a).join(", ")})`)
     : "";
   process.stdout.write(
-    `${ANSI.dim(fmtTime(ts))}  ${icon("broadcast")} ${paintAlias(from)} → #${parent}/${subname}  ${text}${aud}\n`,
+    `${ANSI.dim(fmtTime(ts))}  ${icon("broadcast")} ${paintAlias(from)} → #${parent}/${subname}  ${applyMarkdown(text)}${aud}\n`,
   );
 }
 

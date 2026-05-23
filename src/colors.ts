@@ -213,6 +213,22 @@ export function icon(name: IconName): string {
 
 // 12-hour AM/PM format, no seconds. Drops the seconds component for
 // compactness — chat conversations are paced in minutes, not seconds.
+// Replace inline markdown markers (**bold**, *italic*, _italic_) with ANSI
+// escapes. Bold runs first so `**` is consumed before italic sees it.
+// Italic uses lookbehind/lookahead so it doesn't match inside words
+// (URLs with `*`, snake_case identifiers).
+export const ANSI_BOLD_ON = "\x1b[1m";
+export const ANSI_BOLD_OFF = "\x1b[22m";
+export const ANSI_ITALIC_ON = "\x1b[3m";
+export const ANSI_ITALIC_OFF = "\x1b[23m";
+
+export function applyMarkdown(text: string): string {
+  return text
+    .replace(/\*\*([^*\n]+?)\*\*/g, `${ANSI_BOLD_ON}$1${ANSI_BOLD_OFF}`)
+    .replace(/(?<![*\w])\*([^*\n]+?)\*(?!\w)/g, `${ANSI_ITALIC_ON}$1${ANSI_ITALIC_OFF}`)
+    .replace(/(?<![_\w])_([^_\n]+?)_(?!\w)/g, `${ANSI_ITALIC_ON}$1${ANSI_ITALIC_OFF}`);
+}
+
 export function fmtTime(ms: number): string {
   const d = new Date(ms);
   const pad = (n: number) => String(n).padStart(2, "0");
