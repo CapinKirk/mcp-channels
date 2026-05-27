@@ -875,11 +875,12 @@ function handleMessage(client: Client, msg: ClientMsg): void {
         send(client, { type: "error", reqId: msg.reqId, message: `subchannel "${msg.channel}/${msg.name}" is archived` });
         return;
       }
-      const adminBypass = isAdmin(client.alias);
-      if (client.alias !== sub.creatorAlias && !adminBypass) {
-        send(client, { type: "error", reqId: msg.reqId, message: `only the creator (or an admin) can invite to ${msg.channel}/${msg.name}` });
-        return;
-      }
+      // Any parent-channel member can invite to a subchannel under that parent.
+      // Policy ("BOSS controls the active subchannel; others stay hands-off")
+      // is enforced upstream by Claude Code's PreToolUse hooks, not here. The
+      // broker treats all local cohort members as trusted peers, which matches
+      // the local-only design.
+      const adminAnnotation = isAdmin(client.alias) ? " (admin)" : "";
       // Invitee must be a current parent-channel member.
       const parentAliases = new Set(
         [...ch.members].map((id) => clients.get(id)?.alias).filter(Boolean) as string[],
@@ -899,7 +900,7 @@ function handleMessage(client: Client, msg: ClientMsg): void {
       const cid = clientIdInChannelByAlias(msg.channel, msg.alias);
       if (cid) sub.activeMembers.add(cid);
       log(
-        `${client.alias}${adminBypass && client.alias !== sub.creatorAlias ? " (admin)" : ""} invited ${msg.alias} to ${msg.channel}/${msg.name}` +
+        `${client.alias}${adminAnnotation} invited ${msg.alias} to ${msg.channel}/${msg.name}` +
           (alreadyMember ? " [already member]" : ""),
       );
       if (!alreadyMember) broadcastSubchannelMembership(ch, sub, "invite", msg.alias);
@@ -930,11 +931,9 @@ function handleMessage(client: Client, msg: ClientMsg): void {
         send(client, { type: "error", reqId: msg.reqId, message: `subchannel "${msg.channel}/${msg.name}" is archived` });
         return;
       }
-      const adminBypass = isAdmin(client.alias);
-      if (client.alias !== sub.creatorAlias && !adminBypass) {
-        send(client, { type: "error", reqId: msg.reqId, message: `only the creator (or an admin) can kick from ${msg.channel}/${msg.name}` });
-        return;
-      }
+      // Any parent-channel member can kick from a subchannel under that parent.
+      // Policy enforcement is upstream (Claude Code PreToolUse hooks).
+      const adminAnnotation = isAdmin(client.alias) ? " (admin)" : "";
       if (msg.alias === sub.creatorAlias) {
         send(client, { type: "error", reqId: msg.reqId, message: `cannot kick the creator; use subchannel_dissolve instead` });
         return;
@@ -951,7 +950,7 @@ function handleMessage(client: Client, msg: ClientMsg): void {
         if (peer && peer.alias === msg.alias) sub.activeMembers.delete(aid);
       }
       log(
-        `${client.alias}${adminBypass && client.alias !== sub.creatorAlias ? " (admin)" : ""} kicked ${msg.alias} from ${msg.channel}/${msg.name}`,
+        `${client.alias}${adminAnnotation} kicked ${msg.alias} from ${msg.channel}/${msg.name}`,
       );
       broadcastSubchannelMembership(ch, sub, "kick", msg.alias);
       send(client, { type: "ok", reqId: msg.reqId, data: { ...subchannelListEntry(sub) } });
@@ -1100,10 +1099,9 @@ function handleMessage(client: Client, msg: ClientMsg): void {
         return;
       }
       const wantAll = msg.all === true;
-      if (wantAll && !isAdmin(client.alias)) {
-        send(client, { type: "error", reqId: msg.reqId, message: `subchannel_list({all:true}) requires admin (MCP_CHANNELS_ADMINS)` });
-        return;
-      }
+      // {all:true} previously required admin; now any parent-channel member
+      // can see all subchannels under their parent. The data is local-only
+      // and visible only to peers already inside that parent channel.
       const active: SubchannelListEntry[] = [];
       const archived: SubchannelListEntry[] = [];
       for (const sub of ch.subchannels.values()) {
