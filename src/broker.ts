@@ -875,11 +875,19 @@ function handleMessage(client: Client, msg: ClientMsg): void {
         send(client, { type: "error", reqId: msg.reqId, message: `subchannel "${msg.channel}/${msg.name}" is archived` });
         return;
       }
-      // Any parent-channel member can invite to a subchannel under that parent.
-      // Policy ("BOSS controls the active subchannel; others stay hands-off")
-      // is enforced upstream by Claude Code's PreToolUse hooks, not here. The
-      // broker treats all local cohort members as trusted peers, which matches
-      // the local-only design.
+      // Creator-or-admin only. Subchannel membership is the siloing primitive:
+      // a coordinator (creator/BOSS) decides exactly who is in each silo, so a
+      // non-creator member must not be able to pull additional peers in. This
+      // matches subchannel_dissolve's guard and the documented contract
+      // ("only the creator or an admin can invite/kick/dissolve/archive").
+      if (client.alias !== sub.creatorAlias && !isAdmin(client.alias)) {
+        send(client, {
+          type: "error",
+          reqId: msg.reqId,
+          message: `only the creator (or an admin) can invite to ${msg.channel}/${msg.name}`,
+        });
+        return;
+      }
       const adminAnnotation = isAdmin(client.alias) ? " (admin)" : "";
       // Invitee must be a current parent-channel member.
       const parentAliases = new Set(
@@ -931,8 +939,16 @@ function handleMessage(client: Client, msg: ClientMsg): void {
         send(client, { type: "error", reqId: msg.reqId, message: `subchannel "${msg.channel}/${msg.name}" is archived` });
         return;
       }
-      // Any parent-channel member can kick from a subchannel under that parent.
-      // Policy enforcement is upstream (Claude Code PreToolUse hooks).
+      // Creator-or-admin only (see subchannel_invite for rationale). Keeps the
+      // silo roster under the coordinator's sole control.
+      if (client.alias !== sub.creatorAlias && !isAdmin(client.alias)) {
+        send(client, {
+          type: "error",
+          reqId: msg.reqId,
+          message: `only the creator (or an admin) can kick from ${msg.channel}/${msg.name}`,
+        });
+        return;
+      }
       const adminAnnotation = isAdmin(client.alias) ? " (admin)" : "";
       if (msg.alias === sub.creatorAlias) {
         send(client, { type: "error", reqId: msg.reqId, message: `cannot kick the creator; use subchannel_dissolve instead` });
@@ -1099,9 +1115,18 @@ function handleMessage(client: Client, msg: ClientMsg): void {
         return;
       }
       const wantAll = msg.all === true;
-      // {all:true} previously required admin; now any parent-channel member
-      // can see all subchannels under their parent. The data is local-only
-      // and visible only to peers already inside that parent channel.
+      // {all:true} is the cross-silo audit surface — admin-only. A regular
+      // member sees only the subchannels (silos) it belongs to; only an admin
+      // (BOSS) may enumerate every silo under the parent. This preserves the
+      // "siloed by default, only the coordinator sees everything" model.
+      if (wantAll && !isAdmin(client.alias)) {
+        send(client, {
+          type: "error",
+          reqId: msg.reqId,
+          message: `subchannel_list({all:true}) requires admin`,
+        });
+        return;
+      }
       const active: SubchannelListEntry[] = [];
       const archived: SubchannelListEntry[] = [];
       for (const sub of ch.subchannels.values()) {
